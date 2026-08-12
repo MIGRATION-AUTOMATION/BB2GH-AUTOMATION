@@ -240,7 +240,19 @@ validate_repo() {
 # Launch all repos in parallel
 declare -a PIDS=() OUTFILES=()
 while IFS= read -r line; do
+  # Skip empty or all-whitespace lines (robust against blank rows in CSV)
+  [[ -z "${line//[[:space:]]/}" ]] && continue
+
   mapfile -t F < <(parse_csv_line "$line")
+
+  # If required columns are missing in this row, skip it to avoid unbound
+  # array index errors under 'set -u'. Use parameter expansion with a
+  # default to avoid triggering 'unbound variable'.
+  if [[ -z "${F[${COLIDX[project-key]}]:-}" || -z "${F[${COLIDX[repo]}]:-}" || -z "${F[${COLIDX[github_org]}]:-}" || -z "${F[${COLIDX[github_repo]}]:-}" ]]; then
+    echo "[WARN] Skipping malformed/empty CSV row: ${line}" | tee -a "$LOG_FILE"
+    continue
+  fi
+
   bbsProjectKey="$(strip_quotes "${F[${COLIDX[project-key]}]}")"
   bbsRepoSlug="$(strip_quotes "${F[${COLIDX[repo]}]}")"
   ghOrg="$(strip_quotes "${F[${COLIDX[github_org]}]}")"
