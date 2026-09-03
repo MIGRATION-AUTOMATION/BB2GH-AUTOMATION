@@ -15,6 +15,8 @@
 - [Prerequisites](#️-prerequisites)
 - [Initial Setup](#-initial-setup)
 - [Quick Start](#-quick-start)
+- [Repository names vs slugs](#-repository-names-vs-slugs)
+- [Large files / Git LFS](#-large-files--git-lfs)
 
 ---
 
@@ -45,7 +47,7 @@ The [GitHub Enterprise Importer](https://github.com/github/gh-gei) has the follo
   - Commit metadata (authors, dates, messages, SHAs)
 
 - **Maximum Concurrency:**
-  - The default concurrency is **3**. Increase with `--max-concurrent` up to 5.
+  - The default concurrency is **3**. Increase with `--max-concurrent` up to 10.
   - The actual repository migration runs on **GitHub's backend services**, not on the local machine. The script only polls migration status at regular intervals.
 
  - **Github Hosted runners timeout:**
@@ -88,24 +90,36 @@ The [GitHub Enterprise Importer](https://github.com/github/gh-gei) has the follo
 
 ## 🔧 Initial Setup
 
-The workflow file is already present at `bbs2gh-migration.yml`. You only need to configure the repository with the right secrets, variables, and environment on GitHub.
+Two workflows are present: `bbs2gh-migration.yml` (pre-check → migration → validation → monitoring) and `bbs2gh-gitlfs.yml` (large-file scan → large-file migration). You only need to configure the secrets, variables and environments on GitHub.
 
-- **Add Repository Secrets:** Go to your GitHub repo → `Settings` → `Security` → `Secrets and variables` → `Actions` → `Secrets` → `New repository secret`, and add the following:
+**All secrets and variables live in one place.** Put them either on the `bbs-migration` environment or at repository level - you never need to duplicate them. The approval gate is a separate job that holds no secrets, so it cannot cause "secret is empty" failures.
+
+- **Add Secrets:** Go to your GitHub repo → `Settings` → `Security` → `Secrets and variables` → `Actions` → `Secrets` → `New repository secret`, and add the following:
   - `GH_PAT`: GitHub PAT with `repo`, `admin:org`, and `workflow` scopes.
   - `BBS_PAT`: Required for Pre and Post Migration validation stages.
-  - `BBS_USERNAME`: Bitbucket username (if using Basic auth instead)
-  - `BBS_PASSWORD`: Bitbucket password (if using Basic auth instead)
-  - `SSH_USER`: SSH username for the Bitbucket Server host
+  - `BBS_PASSWORD`: Bitbucket password (only if using Basic auth)
   - `SSH_PRIVATE_KEY`: Contents of a passphrase-free private key (e.g. `~/.ssh/id_rsa`)
   - **Storage backend secrets** (add only one set, or none for GitHub-owned storage):
     - `AZURE_STORAGE_CONNECTION_STRING`: Azure Blob Storage
     - `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_BUCKET_NAME`, `AWS_REGION`: AWS S3
   - **Add Repository Variables:** Go to `Settings` → `Security` → `Secrets and variables` → `Actions` → `Variables` → `New Repository variable`, and add:
-    - `BBS_AUTH_TYP`: Basic
+    - `BBS_AUTH_TYPE`: `Basic` (only if using Basic auth; omit when using `BBS_PAT`)
+    - `BBS_USERNAME`: Bitbucket username (only if using Basic auth)
+    - `SSH_USER`: SSH username for the Bitbucket Server host
     - `BBS_BASE_URL`: Bitbucket Server URL e.g. http://bitbucket.example.com:7990
     - `TARGET_API_URL`: Only for GitHub Data Residency e.g. https://api.tenant.ghe.com
-  - **Create the migration-approval Environment:** The migration job is gated by a required reviewer. Go to `Settings` → `Environments` → `New environment`, name it exactly: `migration-approval`
-  - **Then add one or more Required reviewers** - the migration job will pause and wait for approval before running.
+    - `BBS_SHARED_HOME` *(optional)*: Bitbucket **shared home** path *on the Bitbucket Server host* (usually `<bitbucket-home>/shared`). Needed when the archive is not under the gh bbs2gh default `/var/atlassian/application-data/bitbucket/shared`.
+    - `BBS_SSH_PORT` *(optional)*: SSH port for downloading the export archive (default `22`)
+    - `BBS_ARCHIVE_DOWNLOAD_HOST` *(optional)*: Host to SSH to for the archive, if different from the Bitbucket URL host
+    - `BBS_DISABLE_SSL_VERIFY` *(optional)*: `true` for self-signed / internal CA certificates
+    - `RUN_LARGE_FILE_SCAN` / `LARGE_FILE_THRESHOLD_MB` *(optional)*: control the large-file scan (default threshold `400`)
+    - `COMMIT_CHECK` *(optional)*: `false` to skip per-branch commit/SHA checks (default `true`)
+    - `FAIL_ON_VALIDATION_FAILURES` *(optional)*: `true` to fail the Validation job on any discrepancy (default `false`)
+  - **Create two Environments:** Go to `Settings` → `Environments` → `New environment` and create both:
+    - `bbs-migration` — **holds all secrets and variables**. Every working job (pre-check, migration, validation, monitoring) runs here. Do **not** add required reviewers.
+    - `bbs-migration-approval` — **holds nothing at all**. Add one or more **Required reviewers** and leave it otherwise empty.
+  - **How the approval works:** a tiny `Approve migration` job runs in `bbs-migration-approval` and does nothing but wait for a reviewer. The real Migration job depends on it and runs in `bbs-migration`, so it reads the same single set of secrets as every other stage. `bbs2gh-gitlfs.yml` gates its large-file migration the same way.
+  - **Environment names** must match the `environment` and `approval_environment` workflow inputs (defaults above). Change either input at run time if you use different names.
   -  **Prepare `repos.csv`:** Edit repos.csv in the repository root with the repos you want to migrate
    
   
@@ -113,7 +127,7 @@ The workflow file is already present at `bbs2gh-migration.yml`. You only need to
       |--------|-------------|
       | `project-key` | Bitbucket project key (e.g., `MYPROJ`) |
       | `project-name` | Bitbucket project display name |
-      | `repo` | Bitbucket repository slug |
+      | `repo` | Bitbucket repository **slug or display name** - a name such as `Maven Hello World` is resolved to its slug automatically |
       | `github_org` | Target GitHub organization |
       | `github_repo` | Target GitHub repository name |
       | `gh_repo_visibility` | `private`, `internal`, or `public` |
@@ -124,8 +138,8 @@ The workflow file is already present at `bbs2gh-migration.yml`. You only need to
 ## 🚀 Quick Start
 
 **Before you begin**, ensure you've completed the [Initial Setup](#-initial-setup):
-- ✅ Repository secrets and variables configured
-- ✅ migration-approval environment created with reviewers
+- ✅ Secrets and variables configured in **one** place (`bbs-migration` environment, or repo level)
+- ✅ `bbs-migration` environment created **without** reviewers; `bbs-migration-approval` created **with** reviewers and nothing else
 - ✅ repos.csv updated and pushed to the default branch
 
 1. **Trigger the workflow:** Go to `Actions` → `bbs2gh-migration` → Run workflow and set your inputs, then click `Run workflow`.
@@ -133,12 +147,13 @@ The workflow file is already present at `bbs2gh-migration.yml`. You only need to
       - Go to the job's Summary tab and review the pre-check table
       - Check the uploaded artifact `bbs-prechecks-<run-id>` → `bbs_pr_validation_output-<timestamp>.csv`
       - Ensure no repos show open PR warnings. If they do, merge/close those PRs in Bitbucket before proceeding.
-3. **Approve Stage 1 - Migration:** The Migration job pauses waiting for approval. Go to the workflow run and click `Review deployments` → `Approve to release it`.
+3. **Approve Stage 1 - Migration:** The `Approve migration` job pauses waiting for approval. Go to the workflow run and click `Review deployments` → `Approve to release it`. The Migration job starts once approved.
       - Monitor the live status in the job logs (QUEUED / IN PROGRESS / MIGRATED / FAILED).
       - Once complete, download artifact migration-output-csv-<run-id> → repo_migration_output-<timestamp>.csv
       - Confirm all repos show MIGRATED.
 4. **Review Stage 2 — Validation:**  The Validation job runs automatically after migration. Download artifact `validation-output-<run-id>` and check `validation-summary.md`:
       - ✅ All entries show Matching for branches, commit counts, and latest SHAs.
+      - **Branch count and the "missing branches" comparison always cover every branch.** The per-branch commit/SHA deep-check is bounded for large repos: it checks the **default branch only** when a repo has ≤10 branches, or the **default branch plus up to 10 branches** when it has more than 10.
 
 5. **Mannequins generation and reclaim:**  After you run a migration, all user activity in the migrated repository (except Git commits) is attributed to placeholder identities called mannequins.
     -  To generate a CSV file with a list of mannequins for an organization, Optionally, to include mannequins that have already been reclaimed, add the --include-reclaimed flag.: 
@@ -152,6 +167,57 @@ The workflow file is already present at `bbs2gh-migration.yml`. You only need to
 **Next Steps:**
 - **More repositories?** Update `repos.csv` and rerun the workflow
 - **Partial failures?** Fix the root cause, remove successfully migrated repos from `repos.csv`, and rerun workflow for remaining repos
+
+---
+
+## 🔤 Repository names vs slugs
+
+`gh bbs2gh` identifies a repository by its **slug**, not its display name. Bitbucket
+derives the slug from the name (`Maven Hello World` → `maven-hello-world`,
+`solar system` → `solar-system`, `Test21` → `test21`).
+
+You may put **either** form in the `repo` column - the scripts look the repository up
+and substitute the real slug, logging what they did:
+
+```
+[WARNING] 'Maven Hello World' is a repository NAME, not a slug. Resolved to slug 'maven-hello-world' for BBSMIG.
+```
+
+If a value matches no repository at all, the row fails immediately - before any export
+is created - and is listed with the valid options:
+
+```
+[ERROR] No repository in BBSMIG matches the name or slug 'Hello World Repo'.
+[ERROR] Available in BBSMIG: calotracker maven-hello-world solar-system solid-api
+```
+
+That row is recorded in the output CSV as `Failure - Repo Not Found` and the rest of the
+batch continues.
+
+The **Pre-check** job also publishes a name → slug table for every project in `repos.csv`,
+and flags any `repos.csv` entry that matches nothing - use it to fix the CSV before migrating.
+
+---
+
+## 🧬 Large files / Git LFS
+
+Repositories containing very large files can fail to migrate. `bbs2gh-gitlfs.yml` handles
+them separately from the main pipeline:
+
+| Stage | What it does |
+|-------|--------------|
+| `Large-file Scan` | Clones each repo mirror-only and reports every file at or above `large_file_threshold_mb` (default 400MB), by filename |
+| `Large-file Migration` | Migrates **only** the flagged repositories, gated by its own approval |
+
+Outputs: `large_files_report-*.csv` (per file) and `large_file_repos-*.csv` (the skip-list),
+published as the `bbs-lfs-scan-<run-id>` artifact.
+
+To keep flagged repositories out of the main run, pass that scan's run ID to
+`bbs2gh-migration.yml` as the **`lfs_scan_run_id`** input - those repos are then skipped
+and recorded as `Skipped - Large Files`. Leave it empty to migrate everything.
+
+Nothing is converted to Git LFS automatically: `git lfs migrate import` rewrites history,
+so that step stays manual and deliberate.
 
 ---
 

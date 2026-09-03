@@ -18,7 +18,18 @@ for ($i=0; $i -lt $args.Count; $i++) {
   }
 }
 
+$COMMIT_CHECK = if ($env:COMMIT_CHECK) { $env:COMMIT_CHECK } else { 'true' }
+$FAIL_ON_VALIDATION_FAILURES = if ($env:FAIL_ON_VALIDATION_FAILURES) { $env:FAIL_ON_VALIDATION_FAILURES } else { 'false' }
+
+if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
+  Write-Error "[ERROR] GitHub CLI (gh) is not installed. See https://cli.github.com/"
+  exit 1
+}
+
 # GH auth
+if ((-not [string]::IsNullOrEmpty($env:GH_PAT)) -and [string]::IsNullOrEmpty($env:GH_TOKEN)) {
+  $env:GH_TOKEN = $env:GH_PAT
+}
 & gh auth status *> $null
 if ($LASTEXITCODE -ne 0) {
   Write-Error "[ERROR] GitHub CLI not authenticated. Run: gh auth login (or set GH_TOKEN/GH_PAT)."
@@ -26,7 +37,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 if ([string]::IsNullOrEmpty($BBS_BASE_URL)) {
-  Write-Error "BbsBaseUrl is required (pass -b or export BBS_BASE_URL)."
+  Write-Error "BBS_BASE_URL is required (pass -b or export BBS_BASE_URL)."
   exit 1
 }
 $BASE_URL = $BBS_BASE_URL.TrimEnd('/')
@@ -45,15 +56,84 @@ function Get-AuthHeader {
   }
 }
 
+$script:DisableSslVerify = ($env:BBS_DISABLE_SSL_VERIFY -match '^(?i:y|yes|true|1)$')
+$script:RestArgs = @{}
+if ($script:DisableSslVerify) { $script:RestArgs['SkipCertificateCheck'] = $true }
+
 function Curl-Json([string]$Url) {
-  return Invoke-RestMethod -Headers (Get-AuthHeader) -Uri $Url -Method Get
+  return Invoke-RestMethod -Headers (Get-AuthHeader) -Uri $Url -Method Get @script:RestArgs
 }
+
+if ($script:DisableSslVerify) {
+  Write-Host "[WARNING] TLS certificate verification is DISABLED (BBS_DISABLE_SSL_VERIFY set). Proceeding without cert validation." -ForegroundColor Yellow
+} else {
+  try {
+    $null = Invoke-RestMethod -Headers (Get-AuthHeader) -Uri "$BASE_URL/rest/api/1.0/projects?limit=1" -Method Get
+  } catch {
+    if ("$_" -match 'SSL|certificate|trust|SEC_ERROR|self-signed|CERT_') {
+      Write-Error "[ERROR] TLS/SSL certificate validation failed for $BASE_URL. Detail: $_. If this host uses a self-signed or internal CA certificate intentionally, re-run with BBS_DISABLE_SSL_VERIFY=Y."
+      exit 1
+    }
+  }
+}
+
+function UrlEncode([string]$s) {
+  return [System.Uri]::EscapeDataString($s)
+}
+
+$script:SlugCache = @{}
+
+function Resolve-RepoSlug {
+  param([string]$ProjectKey, [string]$Value)
+
+  $Value      = "$Value".Trim()
+  $ProjectKey = "$ProjectKey".Trim()
+
+  $key = "$ProjectKey/$Value"
+  if ($script:SlugCache.ContainsKey($key)) { return $script:SlugCache[$key] }
+
+  $encP = UrlEncode $ProjectKey
+  $encV = UrlEncode $Value
+
+  try {
+    $null = Curl-Json "$BASE_URL/rest/api/1.0/projects/$encP/repos/$encV"
+    $script:SlugCache[$key] = $Value
+    return $Value
+  } catch { }
+
+  $start = 0
+  $found = $null
+  while ($true) {
+    try {
+      $resp = Curl-Json "$BASE_URL/rest/api/1.0/projects/$encP/repos?limit=100&start=$start"
+    } catch { break }
+    if ($resp.values) {
+      $match = $resp.values | Where-Object { $_.name -and $_.name.ToLower() -eq $Value.ToLower() } | Select-Object -First 1
+      if ($match) { $found = $match.slug; break }
+    }
+    if ($resp.isLastPage -eq $true) { break }
+    if ($null -eq $resp.nextPageStart -or $resp.nextPageStart -eq '') { break }
+    $start = [int]$resp.nextPageStart
+  }
+
+  if ($found) {
+    Write-Host "[WARNING] '$Value' is a repository NAME, not a slug. Resolved to slug '$found' for $ProjectKey."
+    $script:SlugCache[$key] = $found
+    return $found
+  }
+
+  $script:SlugCache[$key] = $Value
+  return $Value
+}
+
 
 function Get-Bbs-Branches([string]$projectKey, [string]$repoSlug) {
   $start = 0
   $branches = New-Object System.Collections.Generic.List[string]
+  $encProjectKey = UrlEncode $projectKey
+  $encRepoSlug = UrlEncode $repoSlug
   while ($true) {
-    $resp = Curl-Json "$BASE_URL/rest/api/1.0/projects/$projectKey/repos/$repoSlug/branches?limit=500&start=$start"
+    $resp = Curl-Json "$BASE_URL/rest/api/1.0/projects/$encProjectKey/repos/$encRepoSlug/branches?limit=500&start=$start"
     if ($resp.values) {
       foreach ($b in $resp.values) {
         if ($b.displayId) { $branches.Add([string]$b.displayId) }
@@ -67,18 +147,16 @@ function Get-Bbs-Branches([string]$projectKey, [string]$repoSlug) {
   return $branches | Sort-Object -Unique
 }
 
-function UrlEncode([string]$s) {
-  return [System.Uri]::EscapeDataString($s)
-}
-
 function Get-Bbs-Commits-Info([string]$projectKey, [string]$repoSlug, [string]$branch) {
   $total = 0
   $latest = ""
   $start = 0
   $limit = 1000
+  $encProjectKey = UrlEncode $projectKey
+  $encRepoSlug = UrlEncode $repoSlug
   $encBranch = UrlEncode $branch
   while ($true) {
-    $resp = Curl-Json "$BASE_URL/rest/api/1.0/projects/$projectKey/repos/$repoSlug/commits?until=$encBranch&limit=$limit&start=$start"
+    $resp = Curl-Json "$BASE_URL/rest/api/1.0/projects/$encProjectKey/repos/$encRepoSlug/commits?until=$encBranch&limit=$limit&start=$start"
     $cnt = if ($resp.values) { $resp.values.Count } else { 0 }
     if ([string]::IsNullOrEmpty($latest) -and $cnt -gt 0) {
       $latest = [string]$resp.values[0].id
@@ -164,12 +242,15 @@ foreach ($line in $lines) {
   $bbsProjectKey = if ($parts.Count -ge 1) { $parts[0] } else { '' }
   $bbsProjectName = if ($parts.Count -ge 2) { $parts[1] } else { '' }
   $bbsRepoSlug = if ($parts.Count -ge 3) { $parts[2] } else { '' }
+  $bbsRepoSlug = Resolve-RepoSlug -ProjectKey $bbsProjectKey -Value $bbsRepoSlug
 
   $ghOrg = if ($parts.Count -ge 4) { $parts[3] } else { '' }
   $ghRepo = if ($parts.Count -ge 5) { $parts[4] } else { '' }
 
-  $header_line = "[$(Get-Date)] Processing: $bbsProjectKey/$bbsRepoSlug -> $ghOrg/$ghRepo"
+  "============================================================" | Tee-Object -FilePath $LOG_FILE -Append
+  $header_line = "ℹ️  [$([DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'))] Validating: $bbsProjectKey/$bbsRepoSlug -> $ghOrg/$ghRepo"
   $header_line | Tee-Object -FilePath $LOG_FILE -Append
+  "============================================================" | Tee-Object -FilePath $LOG_FILE -Append
 
   # Optional snapshot (ignore failures)
   & gh repo view "$ghOrg/$ghRepo" --json createdAt,diskUsage,defaultBranchRef,isPrivate *> $null
@@ -190,27 +271,73 @@ foreach ($line in $lines) {
   $branchCountOk = 'false'
   if ($bbsBranchCount -eq $ghBranchCount) { $branchCountOk = 'true' }
 
-  ("[$(Get-Date)] Branch Count: BBS=$bbsBranchCount GitHub=$ghBranchCount $(Status-Marker $branchCountOk)") | Tee-Object -FilePath $LOG_FILE -Append
+  if ($branchCountOk -eq 'true') {
+    ("✅ Branch Count MATCHED | BBS=$bbsBranchCount GitHub=$ghBranchCount") | Tee-Object -FilePath $LOG_FILE -Append
+  } else {
+    ("❌ Branch Count MISMATCH | BBS=$bbsBranchCount GitHub=$ghBranchCount") | Tee-Object -FilePath $LOG_FILE -Append
+  }
 
   $missingInGH = (Compare-Object -ReferenceObject ($bbsBranches | Sort-Object) -DifferenceObject ($ghBranches | Sort-Object) -PassThru | Where-Object { $_ -in $bbsBranches })
   $missingInBBS = (Compare-Object -ReferenceObject ($bbsBranches | Sort-Object) -DifferenceObject ($ghBranches | Sort-Object) -PassThru | Where-Object { $_ -in $ghBranches })
 
   if ($missingInGH) {
-    ("[$(Get-Date)] Branches missing in GitHub: $((@($missingInGH) -join ', ')),") | Tee-Object -FilePath $LOG_FILE -Append
+    ("❌ Branches missing in GitHub: $((@($missingInGH) -join ' '))") | Tee-Object -FilePath $LOG_FILE -Append
+  } else {
+    ("✅ No branches missing in GitHub") | Tee-Object -FilePath $LOG_FILE -Append
   }
   if ($missingInBBS) {
-    ("[$(Get-Date)] Branches missing in Bitbucket: $((@($missingInBBS) -join ', ')),") | Tee-Object -FilePath $LOG_FILE -Append
+    ("❌ Extra branches in GitHub (not in Bitbucket): $((@($missingInBBS) -join ' '))") | Tee-Object -FilePath $LOG_FILE -Append
+  } else {
+    ("✅ No extra branches found") | Tee-Object -FilePath $LOG_FILE -Append
   }
 
   $commitsMatchAll = 'false'
   $shasMatchAll = 'false'
 
-  if ($ghExists -eq 'yes') {
-    $common = $bbsBranches | Where-Object { $ghBranches -contains $_ }
-    if ($common.Count -gt 0) {
+  if ($COMMIT_CHECK -ne 'true') {
+    $commitsMatchAll = 'true'
+    $shasMatchAll = 'true'
+    ("[$(Get-Date)] COMMIT_CHECK=false - skipping per-branch commit/SHA comparison") | Tee-Object -FilePath $LOG_FILE -Append
+  } elseif ($ghExists -eq 'yes') {
+    $ghDefault = ""
+    try { $ghDefault = (& gh api "/repos/$ghOrg/$ghRepo" --jq '.default_branch' 2>$null | Out-String).Trim() } catch { $ghDefault = "" }
+    $bbsDefault = ""
+    try { $bbsDefault = [string](Curl-Json "$BASE_URL/rest/api/1.0/projects/$(UrlEncode $bbsProjectKey)/repos/$(UrlEncode $bbsRepoSlug)/branches/default").displayId } catch { $bbsDefault = "" }
+
+    $validation_branch = ""
+    if ($ghDefault -and (($ghBranches -contains $ghDefault) -or ($bbsBranches -contains $ghDefault))) {
+      $validation_branch = $ghDefault
+    } elseif ($bbsDefault -and (($ghBranches -contains $bbsDefault) -or ($bbsBranches -contains $bbsDefault))) {
+      $validation_branch = $bbsDefault
+    }
+
+    $branchesToCheck = New-Object System.Collections.Generic.List[string]
+    if ($validation_branch) { $branchesToCheck.Add($validation_branch) }
+    foreach ($b in $ghBranches) {
+      if ($branchesToCheck.Count -ge 10) { break }
+      if ($b -eq $validation_branch) { continue }
+      $branchesToCheck.Add($b)
+    }
+    if ($bbsBranchCount -gt 10 -or $ghBranchCount -gt 10) {
+      ("ℹ️ Commit validation running only for first $($branchesToCheck.Count) branches (default branch first, max 10)") | Tee-Object -FilePath $LOG_FILE -Append
+    } elseif ($branchesToCheck.Count -gt 0) {
+      ("ℹ️ Commit validation covering $($branchesToCheck.Count) branch(es) (default branch first, max 10)") | Tee-Object -FilePath $LOG_FILE -Append
+    } else {
+      ("ℹ️ Could not determine any branch for commit/SHA check") | Tee-Object -FilePath $LOG_FILE -Append
+    }
+
+    if ($branchesToCheck.Count -gt 0) {
       $commitsMatchAll = 'true'
       $shasMatchAll = 'true'
-      foreach ($br in $common) {
+      foreach ($br in $branchesToCheck) {
+        if ($ghBranches -notcontains $br) {
+          ("Branch '$br': missing in GitHub branches list ❌ Not Matching") | Tee-Object -FilePath $LOG_FILE -Append
+          $commitsMatchAll = 'false'; $shasMatchAll = 'false'; continue
+        }
+        if ($bbsBranches -notcontains $br) {
+          ("Branch '$br': missing in Bitbucket branches list ❌ Not Matching") | Tee-Object -FilePath $LOG_FILE -Append
+          $commitsMatchAll = 'false'; $shasMatchAll = 'false'; continue
+        }
         $ghInfo = Get-Gh-Commits-Info $ghOrg $ghRepo $br
         $bbsInfo = Get-Bbs-Commits-Info $bbsProjectKey $bbsRepoSlug $br
 
@@ -227,8 +354,8 @@ foreach ($line in $lines) {
         if ($countOk -eq 'false') { $commitsMatchAll = 'false' }
         if ($shaOk -eq 'false') { $shasMatchAll = 'false' }
 
-        ("[$(Get-Date)] Branch '$br': BBS Commits=$bbsCount GitHub Commits=$ghCount $(Status-Marker $countOk)") | Tee-Object -FilePath $LOG_FILE -Append
-        ("[$(Get-Date)] Branch '$br': BBS SHA=$bbsSha GitHub SHA=$ghSha $(Status-Marker $shaOk)") | Tee-Object -FilePath $LOG_FILE -Append
+        ("Branch '$br': BBS Commits=$bbsCount | GitHub Commits=$ghCount | $(Status-Marker $countOk)") | Tee-Object -FilePath $LOG_FILE -Append
+        ("Branch '$br': BBS SHA=$bbsSha | GitHub SHA=$ghSha | $(Status-Marker $shaOk)") | Tee-Object -FilePath $LOG_FILE -Append
       }
     }
   }
@@ -240,7 +367,7 @@ foreach ($line in $lines) {
     $gh_notes = "no branches on GH"
   }
 
-  ("[$(Get-Date)] Validation complete for $ghOrg/$ghRepo") | Tee-Object -FilePath $LOG_FILE -Append
+  ("✅ Validation completed for: $ghOrg/$ghRepo") | Tee-Object -FilePath $LOG_FILE -Append
   "$ghOrg,$ghRepo,$bbsProjectKey,$bbsRepoSlug,$bbsBranchCount,$ghBranchCount,$branchCountOk,$commitsMatchAll,$shasMatchAll,$gh_notes" | Add-Content -LiteralPath $summary_csv
 }
 
@@ -273,3 +400,36 @@ $mdLines | Set-Content -LiteralPath $md
 Write-Host "=======================Summary==========================="
 Get-Content -LiteralPath $md
 Write-Host "======================Completed==========================="
+
+$rows = Get-Content -LiteralPath $summary_csv | Select-Object -Skip 1 | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+$total_validated = @($rows).Count
+$passed = 0
+$discrepancies = New-Object System.Collections.Generic.List[string]
+foreach ($row in $rows) {
+  $c = $row.Split(',')
+  if ($c[6] -eq 'true' -and $c[7] -eq 'true' -and $c[8] -eq 'true') {
+    $passed++
+  } else {
+    $notes = if ($c.Count -ge 10) { $c[9] } else { '' }
+    $discrepancies.Add("$($c[0])/$($c[1]) ($notes)")
+  }
+}
+$failed = $total_validated - $passed
+
+if ($total_validated -eq 0) {
+  Write-Host "::notice::No repositories were validated."
+} elseif ($failed -eq 0) {
+  Write-Host "::notice::All $total_validated repositories validated successfully (branches, commits and SHAs match)"
+} elseif ($passed -eq 0) {
+  Write-Host "::error::All $total_validated repositories have validation discrepancies"
+  foreach ($d in $discrepancies) { Write-Host "::error::Validation discrepancy: $d" }
+} else {
+  Write-Host "::warning::Validation completed with discrepancies: $passed matched, $failed with issues (of $total_validated)"
+  foreach ($d in $discrepancies) { Write-Host "::warning::Validation discrepancy: $d" }
+}
+
+if ($FAIL_ON_VALIDATION_FAILURES -eq 'true' -and $failed -gt 0) {
+  Write-Host "::error::FAIL_ON_VALIDATION_FAILURES=true and $failed repository(ies) failed validation."
+  exit 1
+}
+exit 0

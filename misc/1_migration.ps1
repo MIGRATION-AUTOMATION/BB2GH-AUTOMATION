@@ -39,8 +39,8 @@ if (-not ($MAX_CONCURRENT -is [int])) {
   Write-Host "`e[31m[ERROR] --max-concurrent must be an integer`e[0m"
   exit 1
 }
-if ($MAX_CONCURRENT -gt 20) {
-  Write-Host "`e[31m[ERROR] Maximum concurrent migrations ($MAX_CONCURRENT) exceeds the allowed limit of 20.`e[0m"
+if ($MAX_CONCURRENT -gt 10) {
+  Write-Host "`e[31m[ERROR] Maximum concurrent migrations ($MAX_CONCURRENT) exceeds the allowed limit of 10.`e[0m"
   exit 1
 }
 if ($MAX_CONCURRENT -lt 1) {
@@ -67,11 +67,88 @@ $OUTPUT_CSV_PATH = if ([string]::IsNullOrEmpty($OUTPUT_PATH)) {
   $OUTPUT_PATH
 }
 
+if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
+  Write-Host "`e[31m[ERROR] GitHub CLI (gh) is not installed. See https://cli.github.com/`e[0m"
+  exit 1
+}
+LogV "gh version: $((& gh --version | Select-Object -First 1))"
+& gh bbs2gh --version *> $null
+if ($LASTEXITCODE -ne 0) {
+  Write-Host "`e[31m[ERROR] Required gh extension 'gh-bbs2gh' is not installed. Install with: gh extension install github/gh-bbs2gh`e[0m"
+  exit 1
+}
+LogV "gh bbs2gh version: $((& gh bbs2gh --version 2>$null | Select-Object -First 1))"
+
 # gh auth
 & gh auth status *> $null
 if ($LASTEXITCODE -ne 0) {
   Write-Host "`e[31m[ERROR] GitHub CLI not authenticated. Run: gh auth login (or set GH_TOKEN/GH_PAT).`e[0m"
   exit 1
+}
+
+function Get-BbsInstallPath {
+  if ($env:BITBUCKET_HOME -and (Test-Path -LiteralPath $env:BITBUCKET_HOME -PathType Container)) {
+    Write-Host "`e[32m[OK] Bitbucket Server home found via BITBUCKET_HOME: $($env:BITBUCKET_HOME)`e[0m"
+    return
+  }
+  $detected = $null
+  try {
+    $onWindows = ($IsWindows -eq $true) -or ($env:OS -eq 'Windows_NT')
+    if ($onWindows) {
+      $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'bitbucket' -and $_.CommandLine -match 'home' }
+      foreach ($pr in $procs) {
+        if ($pr.CommandLine -match 'bitbucket[._]home=([^\s";]+)') { $detected = $Matches[1]; break }
+      }
+    } else {
+      $line = (& ps -ef 2>$null | Select-String -Pattern 'bitbucket' | Select-String -Pattern 'home' | Select-Object -First 1)
+      if ($line) {
+        if ("$line" -match 'bitbucket[._]home=([^\s]+)') { $detected = $Matches[1] }
+        elseif ("$line" -match '(/[^\s]+/bitbucket[^\s]*)') { $detected = $Matches[1] }
+      }
+    }
+  } catch { }
+  if ($detected) {
+    $env:BITBUCKET_HOME = $detected
+    Write-Host "`e[32m[OK] Bitbucket Server home auto-detected from running process: $detected`e[0m"
+    return
+  }
+  foreach ($p in @('/var/atlassian/application-data/bitbucket','/opt/atlassian/bitbucket','C:\Atlassian\ApplicationData\Bitbucket','C:\Program Files\Atlassian\Bitbucket')) {
+    if (Test-Path -LiteralPath $p -PathType Container) {
+      $env:BITBUCKET_HOME = $p
+      Write-Host "`e[32m[OK] Bitbucket Server found at default location: $p`e[0m"
+      return
+    }
+  }
+  $launcher = Get-Command start-bitbucket.sh, start-bitbucket.bat, bitbucket -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($launcher) {
+    $bbsHome = Split-Path -Parent (Split-Path -Parent $launcher.Source)
+    if (-not $bbsHome) { $bbsHome = Split-Path -Parent $launcher.Source }
+    $env:BITBUCKET_HOME = $bbsHome
+    Write-Host "`e[32m[OK] Bitbucket Server launcher found on PATH: $($launcher.Source) (home: $bbsHome)`e[0m"
+    return
+  }
+  Write-Host "`e[33m[WARNING] Bitbucket Server install not found locally (checked BITBUCKET_HOME, running process, default dirs, PATH). Continuing (remote/SSH migration does not require a local install).`e[0m"
+}
+Get-BbsInstallPath
+
+$BBS_SHARED_HOME = $env:BBS_SHARED_HOME
+if ([string]::IsNullOrEmpty($BBS_SHARED_HOME) -and -not [string]::IsNullOrEmpty($env:BITBUCKET_HOME)) {
+  $bbsHomeTrimmed = $env:BITBUCKET_HOME.TrimEnd('/','\')
+  $bbsDerived     = $bbsHomeTrimmed
+  if ($bbsDerived -notmatch '[\\/]shared$') { $bbsDerived = Join-Path $bbsDerived 'shared' }
+  if (Test-Path -LiteralPath (Join-Path $bbsDerived 'data/migration/export')) {
+    $BBS_SHARED_HOME = $bbsDerived
+  } elseif (Test-Path -LiteralPath (Join-Path $bbsHomeTrimmed 'data/migration/export')) {
+    $BBS_SHARED_HOME = $bbsHomeTrimmed
+    Write-Host "`e[32m[OK] Export directory found directly under BITBUCKET_HOME; using it as the shared home.`e[0m"
+  } else {
+    $BBS_SHARED_HOME = $bbsDerived
+  }
+}
+if ([string]::IsNullOrEmpty($BBS_SHARED_HOME)) {
+  Write-Host "`e[33m[WARNING] Neither BBS_SHARED_HOME nor BITBUCKET_HOME is set. gh bbs2gh will look for the export archive under its default shared home. Set BBS_SHARED_HOME to the shared home path ON THE BITBUCKET SERVER HOST if your install differs.`e[0m"
+} else {
+  Write-Host "`e[32m[OK] Bitbucket shared home passed to gh bbs2gh: $BBS_SHARED_HOME`e[0m"
 }
 
 # BBS env validation
@@ -239,6 +316,101 @@ $JOB_LASTLEN = @{}   # job.Id -> last printed length (bytes)
 $QUEUE = New-Object System.Collections.Generic.List[string]
 $MIGRATED = New-Object System.Collections.Generic.List[string]
 $FAILED = New-Object System.Collections.Generic.List[string]
+$SKIPPED_LARGE = New-Object System.Collections.Generic.List[string]
+
+$MIGRATE_LARGE_FILE_REPOS_FLAG = ($env:MIGRATE_LARGE_FILE_REPOS -match '^(?i:y|yes|true|1)$')
+$LARGE_FILE_SKIP = @{}
+
+function Load-LargeFileSkipList {
+  if ($MIGRATE_LARGE_FILE_REPOS_FLAG) {
+    Write-Host "[WARNING] MIGRATE_LARGE_FILE_REPOS is enabled - repos containing large files will be migrated. Ensure Git LFS is configured or migration may fail." -ForegroundColor Yellow
+    return
+  }
+  $f = $env:LARGE_FILE_REPOS_CSV
+  if ([string]::IsNullOrEmpty($f)) {
+    $f = (Get-ChildItem -Path . -Filter 'large_file_repos-*.csv' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName)
+  }
+  if ([string]::IsNullOrEmpty($f)) {
+    $d = Split-Path -Parent $CSV_PATH
+    if ([string]::IsNullOrEmpty($d)) { $d = '.' }
+    $f = (Get-ChildItem -Path $d -Filter 'large_file_repos-*.csv' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName)
+  }
+  if ([string]::IsNullOrEmpty($f) -or -not (Test-Path -LiteralPath $f)) {
+    return
+  }
+  foreach ($line in (Get-Content -LiteralPath $f)) {
+    if ([string]::IsNullOrWhiteSpace($line)) { continue }
+    $p = $line.Split(',')
+    if ($p.Count -lt 2) { continue }
+    $pk = (Strip-Quotes $p[0]).Trim()
+    $rs = (Strip-Quotes $p[1]).Trim()
+    if ([string]::IsNullOrEmpty($pk) -or [string]::IsNullOrEmpty($rs) -or $pk -eq 'project_key') { continue }
+    $LARGE_FILE_SKIP["$pk/$rs"] = $true
+  }
+  if ($LARGE_FILE_SKIP.Count -gt 0) {
+    Write-Host "[WARNING] Large-file skip-list loaded from ${f}: $($LARGE_FILE_SKIP.Count) repo(s) will be skipped. Set MIGRATE_LARGE_FILE_REPOS=true to migrate them anyway." -ForegroundColor Yellow
+  }
+}
+Load-LargeFileSkipList
+
+$script:BbsRestArgs = @{}
+if ($env:BBS_DISABLE_SSL_VERIFY -match '^(?i:y|yes|true|1)$') { $script:BbsRestArgs['SkipCertificateCheck'] = $true }
+
+function Get-BbsAuthHeader {
+    if (-not [string]::IsNullOrEmpty($env:BBS_PAT)) {
+        return @{ Authorization = "Bearer $($env:BBS_PAT)" }
+    }
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes("$($env:BBS_USERNAME):$($env:BBS_PASSWORD)")
+    return @{ Authorization = "Basic $([Convert]::ToBase64String($bytes))" }
+}
+
+$script:SlugCache = @{}
+
+function Resolve-RepoSlug {
+    param([string]$ProjectKey, [string]$Value)
+
+    $Value      = $Value.Trim()
+    $ProjectKey = $ProjectKey.Trim()
+
+    $key = "$ProjectKey/$Value"
+    if ($script:SlugCache.ContainsKey($key)) { return $script:SlugCache[$key] }
+
+    $encP = [Uri]::EscapeDataString($ProjectKey)
+    $encV = [Uri]::EscapeDataString($Value)
+
+    try {
+        $null = Invoke-RestMethod -Uri "$($env:BBS_BASE_URL.TrimEnd('/'))/rest/api/1.0/projects/$encP/repos/$encV" `
+            -Headers (Get-BbsAuthHeader) -Method Get -ErrorAction Stop @script:BbsRestArgs
+        $script:SlugCache[$key] = $Value
+        return $Value
+    } catch { }
+
+    $start = 0
+    $found = $null
+    while ($true) {
+        try {
+            $resp = Invoke-RestMethod -Uri "$($env:BBS_BASE_URL.TrimEnd('/'))/rest/api/1.0/projects/$encP/repos?limit=100&start=$start" `
+                -Headers (Get-BbsAuthHeader) -Method Get -ErrorAction Stop @script:BbsRestArgs
+        } catch { break }
+        if ($resp.values) {
+            $match = $resp.values | Where-Object { $_.name -and $_.name.ToLower() -eq $Value.ToLower() } | Select-Object -First 1
+            if ($match) { $found = $match.slug; break }
+        }
+        if ($resp.isLastPage -eq $true) { break }
+        if ($null -eq $resp.nextPageStart -or $resp.nextPageStart -eq '') { break }
+        $start = [int]$resp.nextPageStart
+    }
+
+    if ($found) {
+        Write-Host "[WARNING] '$Value' is a repository NAME, not a slug. Resolved to slug '$found' for $ProjectKey." -ForegroundColor Yellow
+        $script:SlugCache[$key] = $found
+        return $found
+    }
+
+    Write-Host "[WARNING] Could not resolve '$ProjectKey/$Value' to a repository slug. Passing it through unchanged." -ForegroundColor Yellow
+    $script:SlugCache[$key] = $Value
+    return $Value
+}
 
 # Load queue from CSV rows (skip header)
 $LINE_NUM = 0
@@ -261,6 +433,14 @@ foreach ($line in (Get-Content -LiteralPath $CSV_PATH)) {
     continue
   }
 
+  $repoSlug = Resolve-RepoSlug -ProjectKey $projectKey -Value $repoSlug
+
+  if ($LARGE_FILE_SKIP.ContainsKey("$projectKey/$repoSlug")) {
+    Write-Host "[WARNING] Skipping $projectKey/$repoSlug -> $github_org/${github_repo}: contains large file(s) flagged by prechecks." -ForegroundColor Yellow
+    $SKIPPED_LARGE.Add("$projectKey,$projectName,$repoSlug,$github_org,$github_repo,$gh_repo_visibility")
+    continue
+  }
+
   $QUEUE.Add("$projectKey,$projectName,$repoSlug,$github_org,$github_repo,$gh_repo_visibility")
 }
 
@@ -270,9 +450,16 @@ foreach ($item in $QUEUE) {
   $p = $item.Split(',',6)
   Append-Status-Row $p[0] $p[1] $p[2] $p[3] $p[4] $p[5] "Pending" ""
 }
+foreach ($item in $SKIPPED_LARGE) {
+  $p = $item.Split(',',6)
+  Append-Status-Row $p[0] $p[1] $p[2] $p[3] $p[4] $p[5] "Skipped - Large Files" ""
+}
 
 Write-Host "[INFO] Starting migration with $MAX_CONCURRENT concurrent jobs..."
 Write-Host "[INFO] Processing $($QUEUE.Count) repositories from: $CSV_PATH"
+if ($SKIPPED_LARGE.Count -gt 0) {
+  Write-Host "[INFO] Skipping $($SKIPPED_LARGE.Count) repositories flagged with large files (deferred for Git LFS migration)."
+}
 Write-Host "[INFO] Initialized migration status output: $OUTPUT_CSV_PATH"
 
 # Status bar
@@ -328,7 +515,7 @@ while (($QUEUE.Count -gt 0) -or ($JOB_JOBS.Keys.Count -gt 0)) {
 
     # Start background job (writes ONLY to log file and .result)
     $job = Start-Job -ScriptBlock {
-      param($projectKey,$projectName,$repoSlug,$github_org,$github_repo,$gh_repo_visibility,$log_file,$BBS_BASE_URL,$SSH_USER,$SSH_PRIVATE_KEY_PATH,$SSH_PRIVATE_KEY,$TARGET_API_URL,$STORAGE_ARGS)
+      param($projectKey,$projectName,$repoSlug,$github_org,$github_repo,$gh_repo_visibility,$log_file,$BBS_BASE_URL,$SSH_USER,$SSH_PRIVATE_KEY_PATH,$SSH_PRIVATE_KEY,$TARGET_API_URL,$STORAGE_ARGS,$SharedHome)
 
       function Resolve-KeyPath([string]$input, [string]$fallbackPath) {
         if (-not [string]::IsNullOrEmpty($input) -and $input.Contains('BEGIN') -and $input.Contains('PRIVATE KEY')) {
@@ -378,13 +565,23 @@ while (($QUEUE.Count -gt 0) -or ($JOB_JOBS.Keys.Count -gt 0)) {
         $env:BBS_USERNAME = $env:BBS_USERNAME
         $env:BBS_PASSWORD = $env:BBS_PASSWORD
 
+        $tlsArgs = @()
+        if ($env:BBS_DISABLE_SSL_VERIFY -match '^(?i:y|yes|true|1)$') { $tlsArgs = @('--no-ssl-verify') }
+
+        $sharedHomeArgs = @()
+        if (-not [string]::IsNullOrEmpty($SharedHome)) { $sharedHomeArgs = @('--bbs-shared-home', $SharedHome) }
+
+        $sshExtraArgs = @()
+        if (-not [string]::IsNullOrEmpty($env:BBS_SSH_PORT)) { $sshExtraArgs += @('--ssh-port', $env:BBS_SSH_PORT) }
+        if (-not [string]::IsNullOrEmpty($env:BBS_ARCHIVE_DOWNLOAD_HOST)) { $sshExtraArgs += @('--archive-download-host', $env:BBS_ARCHIVE_DOWNLOAD_HOST) }
+
         $cmdArgs = @('bbs2gh','migrate-repo',
           '--bbs-server-url', $BBS_BASE_URL,
           '--bbs-project', $projectKey,
           '--bbs-repo', $repoSlug,
           '--github-org', $github_org,
           '--github-repo', $github_repo
-        ) + $STORAGE_ARGS + @(
+        ) + $STORAGE_ARGS + $tlsArgs + $sharedHomeArgs + $sshExtraArgs + @(
           '--ssh-user', $SSH_USER,
           '--ssh-private-key', $resolvedKey,
           '--target-api-url', $TARGET_API_URL,
@@ -412,7 +609,7 @@ while (($QUEUE.Count -gt 0) -or ($JOB_JOBS.Keys.Count -gt 0)) {
         Add-Content -LiteralPath $log_file -Value $_.Exception.Message
         "FAILED" | Set-Content -LiteralPath "$log_file.result"
       }
-    } -ArgumentList $projectKey,$projectName,$repoSlug,$github_org,$github_repo,$gh_repo_visibility,$log_file,$BBS_BASE_URL,$env:SSH_USER,$env:SSH_PRIVATE_KEY_PATH,$env:SSH_PRIVATE_KEY,$TARGET_API_URL,$STORAGE_ARGS
+    } -ArgumentList $projectKey,$projectName,$repoSlug,$github_org,$github_repo,$gh_repo_visibility,$log_file,$BBS_BASE_URL,$env:SSH_USER,$env:SSH_PRIVATE_KEY_PATH,$env:SSH_PRIVATE_KEY,$TARGET_API_URL,$STORAGE_ARGS,$BBS_SHARED_HOME
 
     $JOB_JOBS[$job.Id] = $repo_info
     $JOB_LOGS[$job.Id] = $log_file
@@ -485,9 +682,39 @@ Write-Host ""
 Write-Host ""
 Write-Host "[INFO] All migrations completed."
 $total_repos = (Get-Content -LiteralPath $CSV_PATH).Count - 1
-Write-Host "[SUMMARY] Total: $total_repos / Migrated: $($MIGRATED.Count) / Failed: $($FAILED.Count)"
+Write-Host "[SUMMARY] Total: $total_repos / Migrated: $($MIGRATED.Count) / Failed: $($FAILED.Count) / Skipped (large files): $($SKIPPED_LARGE.Count)"
 Write-Host "[INFO] Wrote migration results with Migration_Status column: $OUTPUT_CSV_PATH"
 
 # Clean up per-repo log files - their content was already streamed to the Actions run log
 Get-ChildItem -Path . -Filter 'migration-*.txt' | Remove-Item -Force -ErrorAction SilentlyContinue
 Write-Host "[INFO] Cleaned up per-repo log files."
+
+if ($SKIPPED_LARGE.Count -gt 0) {
+  Write-Host "::warning::$($SKIPPED_LARGE.Count) repository(ies) were skipped because they contain large files. Convert them to Git LFS and re-run with MIGRATE_LARGE_FILE_REPOS=true."
+  foreach ($item in $SKIPPED_LARGE) {
+    $p = $item.Split(',',6)
+    Write-Host "::warning::Skipped (large files): $($p[3])/$($p[4]) ($($p[0])/$($p[2]))"
+  }
+}
+
+if ($MIGRATED.Count -eq 0 -and $FAILED.Count -eq 0 -and $SKIPPED_LARGE.Count -gt 0) {
+  Write-Host "::notice::No migrations were attempted - all $($SKIPPED_LARGE.Count) repository(ies) were deliberately skipped due to large files."
+  exit 0
+} elseif ($MIGRATED.Count -eq 0) {
+  Write-Host "::error::No repositories were migrated successfully (0 succeeded out of $total_repos)."
+  foreach ($item in $FAILED) {
+    $p = $item.Split(',',6)
+    Write-Host "::error::Failed: $($p[3])/$($p[4]) ($($p[0])/$($p[2]))"
+  }
+  exit 1
+} elseif ($FAILED.Count -eq 0) {
+  Write-Host "::notice::All $($MIGRATED.Count) attempted repositories migrated successfully ($($SKIPPED_LARGE.Count) skipped, $total_repos in CSV)"
+  exit 0
+} else {
+  Write-Host "::warning::Migration completed with partial success: $($MIGRATED.Count) succeeded, $($FAILED.Count) failed, $($SKIPPED_LARGE.Count) skipped out of $total_repos total"
+  foreach ($item in $FAILED) {
+    $p = $item.Split(',',6)
+    Write-Host "::warning::Failed: $($p[3])/$($p[4]) ($($p[0])/$($p[2]))"
+  }
+  exit 0
+}
