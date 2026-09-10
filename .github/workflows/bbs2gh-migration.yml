@@ -4,30 +4,30 @@ on:
   workflow_dispatch:
     inputs:
       environment:
-        description: "GitHub Environment holding secrets & variables for pre-check, validation and monitoring. No required reviewers."
+        description: "GitHub Environment holding secrets & variables"
         required: true
         default: 'bbs-migration'
         type: string
-      approval_environment:
-        description: "GitHub Environment used only by the migration stage. Add required reviewers here to gate migration."
-        required: true
-        default: 'bbs-migration-approval'
-        type: string
       max_concurrent:
-        description: "Maximum concurrent migrations (1-10; the tool supports up to 10)"
+        description: "Maximum concurrent migrations (1-10)"
         required: false
         default: '10'
         type: choice
         options: ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10']
       verbose:
-        description: Enable verbose logging (sets VERBOSE=1 and uploads *.log artifacts if produced)
+        description: Enable verbose logging
         required: false
         default: false
         type: boolean
+      csv_file:
+        description: "CSV file to process (e.g. repos-batch1.csv)"
+        required: true
+        default: "repos.csv"
+        type: string
       runner_label:
-        description: 'Runner label to run on (e.g. ubuntu-latest, or your self-hosted runner label). For multiple labels pass a JSON array, e.g. ["self-hosted","bbs"].'
+        description: "Runner label to run on (e.g. ubuntu-latest, or your self-hosted runner label)."
         required: false
-        default: ubuntu-latest
+        default: github-migration
         type: string
       run_pre_validation:
         description: "Run Stage 1: pre-migration checks (open PRs)"
@@ -47,11 +47,14 @@ on:
         default: 'true'
         type: choice
         options: ['true', 'false']
-        
+     
 permissions:
   contents: read
   actions: write
 
+env:
+  CSV_FILE: ${{ inputs.csv_file }}
+  
 jobs:
   prechecks:
     name: Pre-check
@@ -64,6 +67,20 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      - name: Validate CSV file
+        shell: bash
+        run: |
+          set -euo pipefail
+      
+          if [[ ! -f "$GITHUB_WORKSPACE/${CSV_FILE}" ]]; then
+            echo "::error::CSV file not found: $GITHUB_WORKSPACE/${CSV_FILE}"
+            echo "Available CSV files:"
+            find "$GITHUB_WORKSPACE" -maxdepth 1 -name "*.csv"
+            exit 1
+          fi
+      
+          echo "Using CSV: $GITHUB_WORKSPACE/${CSV_FILE}"
 
       - name: Resolve BBS_BASE_URL (repo/environment variable)
         shell: bash
@@ -102,7 +119,7 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x scripts/*.sh || true
-          ./scripts/0_prechecks.sh -c "$GITHUB_WORKSPACE/repos.csv"
+          ./scripts/0_prechecks.sh -c "$GITHUB_WORKSPACE/${CSV_FILE}"
 
       - name: Collect prechecks output + write summary
         id: precheck-meta
@@ -141,129 +158,6 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # - name: Publish repository name -> slug map
-      #   if: always()
-      #   shell: bash
-      #   env:
-      #     BBS_BASE_URL: ${{ env.BBS_BASE_URL }}
-      #     BBS_PAT: ${{ secrets.BBS_PAT }}
-      #     BBS_AUTH_TYPE: ${{ vars.BBS_AUTH_TYPE }}
-      #     BBS_USERNAME: ${{ vars.BBS_USERNAME }}
-      #     BBS_PASSWORD: ${{ secrets.BBS_PASSWORD }}
-      #     BBS_DISABLE_SSL_VERIFY: ${{ vars.BBS_DISABLE_SSL_VERIFY }}
-      #   run: |
-      #     set -uo pipefail
-      #     BASE_URL="${BBS_BASE_URL%/}"
-
-      #     CURL_OPTS=(-sS)
-      #     case "${BBS_DISABLE_SSL_VERIFY:-}" in
-      #       [Yy]|[Yy][Ee][Ss]|[Tt][Rr][Uu][Ee]|1) CURL_OPTS+=(--insecure) ;;
-      #     esac
-
-      #     if [[ -n "${BBS_PAT:-}" ]]; then
-      #       AUTH="Authorization: Bearer ${BBS_PAT}"
-      #       echo "Auth method: Bearer (BBS_PAT, ${#BBS_PAT} chars)"
-      #     elif [[ "${BBS_AUTH_TYPE:-}" == "Basic" && -n "${BBS_USERNAME:-}" && -n "${BBS_PASSWORD:-}" ]]; then
-      #       AUTH="Authorization: Basic $(printf '%s:%s' "$BBS_USERNAME" "$BBS_PASSWORD" | base64 | tr -d '\n')"
-      #       echo "Auth method: Basic (BBS_USERNAME=${BBS_USERNAME}, password ${#BBS_PASSWORD} chars)"
-      #     else
-      #       echo "::warning::No Bitbucket credentials available - skipping name/slug map."
-      #       exit 0
-      #     fi
-
-      #     csv="$GITHUB_WORKSPACE/repos.csv"
-      #     keys="$(awk -F',' 'NR>1 && NF>=3 {gsub(/\r/,""); gsub(/"/,"",$1); if ($1!="") print $1}' "$csv" 2>/dev/null | sort -u)"
-      #     [[ -z "$keys" ]] && { echo "::notice::No project keys found in repos.csv."; exit 0; }
-
-      #     {
-      #       echo "**🔎 Bitbucket repository name → slug**"
-      #       echo
-      #       echo "\`repos.csv\` may use either the name or the slug; the scripts resolve names to slugs automatically."
-      #       echo
-      #     } >> "$GITHUB_STEP_SUMMARY"
-
-      #     allpairs="$(mktemp)"
-      #     for pk in $keys; do
-      #       encPk="$(jq -rn --arg v "$pk" '$v|@uri')"
-      #       start=0
-      #       pairs="$(mktemp)"
-      #       fetch_ok=true
-      #       while :; do
-      #         body="$(mktemp)"
-      #         status="$(curl "${CURL_OPTS[@]}" -o "$body" -w '%{http_code}' -H "$AUTH" "${BASE_URL}/rest/api/1.0/projects/${encPk}/repos?limit=100&start=${start}" 2>/dev/null || echo 000)"
-      #         if [[ "$status" != "200" ]]; then
-      #           echo "::error::Listing repositories for project '${pk}' failed (HTTP ${status}). $(head -c 300 "$body" 2>/dev/null)"
-      #           fetch_ok=false
-      #           rm -f "$body"
-      #           break
-      #         fi
-      #         jq -r '.values[]? | [.name, .slug] | @tsv' < "$body" >> "$pairs" 2>/dev/null
-      #         last="$(jq -r '.isLastPage' < "$body" 2>/dev/null)"
-      #         nextStart="$(jq -r '.nextPageStart // empty' < "$body" 2>/dev/null)"
-      #         rm -f "$body"
-      #         [[ "$last" == "true" ]] && break
-      #         [[ -z "$nextStart" ]] && break
-      #         start="$nextStart"
-      #       done
-      #       if [[ "$fetch_ok" != true || ! -s "$pairs" ]]; then
-      #         FETCH_FAILED=true
-      #       fi
-
-      #       {
-      #         echo "**Project \`${pk}\`**"
-      #         echo
-      #         if [[ ! -s "$pairs" ]]; then
-      #           echo "⚠️ No repositories returned (check the project key and credentials)."
-      #         else
-      #           echo "| Name | Slug |"
-      #           echo "|-|-|"
-      #           awk -F'\t' '{printf("| `%s` | `%s` |\n", $1, $2)}' "$pairs"
-      #         fi
-      #         echo
-      #       } >> "$GITHUB_STEP_SUMMARY"
-
-      #       awk -F'\t' -v pk="$pk" '{print pk"\t"$1"\t"$2}' "$pairs" >> "$allpairs"
-      #       echo "--- ${pk} ---"
-      #       awk -F'\t' '{printf("  %s  ->  %s\n", $1, $2)}' "$pairs"
-      #       rm -f "$pairs"
-      #     done
-
-      #     if [[ "${FETCH_FAILED:-false}" == true ]]; then
-      #       {
-      #         echo "**⚠️ Could not list repositories**"
-      #         echo
-      #         echo "The name → slug map above is incomplete, so \`repos.csv\` entries were NOT checked."
-      #         echo "Verify the Bitbucket credentials and that the account can read these projects."
-      #       } >> "$GITHUB_STEP_SUMMARY"
-      #       echo "::warning::Skipped the repos.csv match check because the repository listing could not be retrieved."
-      #       exit 0
-      #     fi
-
-      #     unmatched="$(mktemp)"
-      #     awk -F',' 'NR>1 && NF>=3 {gsub(/\r/,""); for(i=1;i<=NF;i++) gsub(/"/,"",$i); if ($1!="" && $3!="") print $1"\t"$3}' "$csv" 2>/dev/null \
-      #     | while IFS=$'\t' read -r pk repo; do
-      #         if ! awk -F'\t' -v pk="$pk" -v r="$repo" '
-      #              $1==pk && (tolower($2)==tolower(r) || $3==r) {found=1} END{exit !found}' "$allpairs"; then
-      #           printf '%s\t%s\n' "$pk" "$repo" >> "$unmatched"
-      #         fi
-      #       done
-
-      #     if [[ -s "$unmatched" ]]; then
-      #       {
-      #         echo "**❌ repos.csv entries that match no repository**"
-      #         echo
-      #         echo "| Project Key | repos.csv value |"
-      #         echo "|-|-|"
-      #         awk -F'\t' '{printf("| `%s` | `%s` |\n", $1, $2)}' "$unmatched"
-      #         echo
-      #         echo "These will fail to migrate. Correct them to one of the names or slugs listed above."
-      #       } >> "$GITHUB_STEP_SUMMARY"
-      #       while IFS=$'\t' read -r pk repo; do
-      #         echo "::warning::repos.csv entry '${pk}/${repo}' matches no repository name or slug in Bitbucket."
-      #       done < "$unmatched"
-      #     fi
-      #     rm -f "$allpairs" "$unmatched"
-
       - name: Upload prechecks output
         if: always()
         uses: actions/upload-artifact@v6
@@ -282,7 +176,7 @@ jobs:
     if: ${{ always()
       && inputs.run_migration == 'true'
       && (needs.prechecks.result == 'success' || (needs.prechecks.result == 'skipped' && inputs.run_pre_validation == 'false')) }}
-    environment: ${{ inputs.approval_environment }}
+    environment: bbs-migration-approval
     steps:
       - name: Approved
         shell: bash
@@ -393,7 +287,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          f="$GITHUB_WORKSPACE/repos.csv"
+          f="$GITHUB_WORKSPACE/${CSV_FILE}"
           [[ -f "$f" ]] || { echo "::error::CSV not found: $f"; exit 1; }
           sed -i 's/\r$//' "$f"
           sed -i 's/, */,/g' "$f"
@@ -407,37 +301,7 @@ jobs:
           set -euo pipefail
           mkdir -p "${{ runner.temp }}/bbs2gh-run"
 
-      - name: Download large-file skip-list from Git LFS scan run
-        if: ${{ inputs.lfs_scan_run_id != '' }}
-        continue-on-error: true
-        uses: actions/download-artifact@v6
-        with:
-          name: bbs-lfs-scan-${{ inputs.lfs_scan_run_id }}
-          path: ${{ runner.temp }}/bbs2gh-run
-          run-id: ${{ inputs.lfs_scan_run_id }}
-          github-token: ${{ secrets.GH_PAT }}
-
-      - name: Resolve large-file skip-list
-        shell: bash
-        working-directory: ${{ runner.temp }}/bbs2gh-run
-        run: |
-          set -euo pipefail
-          if [[ -z "${{ inputs.lfs_scan_run_id }}" ]]; then
-            echo "::notice::No lfs_scan_run_id supplied - every repo in repos.csv will be attempted. Run bbs2gh-gitlfs.yml first to identify and defer large-file repos."
-            echo "LARGE_FILE_REPOS_CSV=" >> "$GITHUB_ENV"
-            exit 0
-          fi
-          skip_csv=$(ls -1t large_file_repos-*.csv 2>/dev/null | head -n 1 || true)
-          if [[ -z "$skip_csv" || ! -f "$skip_csv" ]]; then
-            echo "::warning::lfs_scan_run_id=${{ inputs.lfs_scan_run_id }} was supplied but no skip-list artifact was found in that run. All repos will be attempted."
-            echo "LARGE_FILE_REPOS_CSV=" >> "$GITHUB_ENV"
-            exit 0
-          fi
-          count=$(awk -F',' 'NR>1 && NF>=2 {c++} END{print c+0}' "$skip_csv")
-          echo "::notice::Large-file skip-list: $count repo(s) will be skipped and left to bbs2gh-gitlfs.yml ($skip_csv)."
-          echo "LARGE_FILE_REPOS_CSV=${{ runner.temp }}/bbs2gh-run/${skip_csv}" >> "$GITHUB_ENV"
-
-      # Use a clean GH_CONFIG_DIR so `gh auth status` inside 1_migration.sh resolves correctly for Data Residency endpoints.
+     # Use a clean GH_CONFIG_DIR so `gh auth status` inside 1_migration.sh resolves correctly for Data Residency endpoints.
       - name: Prepare clean gh auth for migration
         shell: bash
         env:
@@ -467,6 +331,7 @@ jobs:
           BBS_SHARED_HOME: ${{ vars.BBS_SHARED_HOME }}
           BBS_SSH_PORT: ${{ vars.BBS_SSH_PORT }}
           BBS_ARCHIVE_DOWNLOAD_HOST: ${{ vars.BBS_ARCHIVE_DOWNLOAD_HOST }}
+          GH_PAT: ${{ secrets.GH_PAT }}
           SSH_USER: ${{ vars.SSH_USER }}
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
           TARGET_API_URL: ${{ env.TARGET_API_URL }}
@@ -482,7 +347,7 @@ jobs:
           chmod +x "$GITHUB_WORKSPACE"/scripts/*.sh || true
 
           "$GITHUB_WORKSPACE"/scripts/1_migration.sh \
-            --csv "$GITHUB_WORKSPACE/repos.csv" \
+            --csv "$GITHUB_WORKSPACE/${CSV_FILE}" \
             --max-concurrent "${{ inputs.max_concurrent }}" \
             --target-api-url "${TARGET_API_URL}"
 
@@ -636,11 +501,17 @@ jobs:
 
           if [[ "${#mig_csvs[@]}" -eq 0 ]]; then
             echo "::warning::No migration output CSV found — falling back to full repos.csv"
-            tr -d '\r' < "$GITHUB_WORKSPACE/repos.csv" | grep -v '^[[:space:]]*$' > "$filtered"
+            tr -d '\r' < "$GITHUB_WORKSPACE/${CSV_FILE}" \
+            | sed '1s/^\xEF\xBB\xBF//' \
+            | grep -v '^[[:space:]]*$' \
+            > "$filtered"
             count=$(awk 'NR>1' "$filtered" | wc -l | tr -d ' ')
           else
             # Header from original repos.csv (project-key,project-name,repo,github_org,github_repo,gh_repo_visibility)
-            head -n 1 "$GITHUB_WORKSPACE/repos.csv" | tr -d '\r' > "$filtered"
+            head -n 1 "$GITHUB_WORKSPACE/${CSV_FILE}" \
+            | tr -d '\r' \
+            | sed '1s/^\xEF\xBB\xBF//' \
+            > "$filtered"
             # Keep rows where col 7 (Migration_Status) == Success, across the standard and large-file runs
             for c in "${mig_csvs[@]}"; do
               echo "Reading migration output: $c"
@@ -651,6 +522,17 @@ jobs:
           fi
           echo "count=$count" >> "$GITHUB_OUTPUT"
           echo "filtered_csv=$filtered" >> "$GITHUB_OUTPUT"
+          echo "Filtered CSV header:"
+          head -n 1 "$filtered" | cat -A
+          
+          python3 - "$filtered" <<'PY'
+          import csv
+          import sys
+          
+          with open(sys.argv[1], encoding="utf-8-sig", newline="") as handle:
+              reader = csv.reader(handle)
+              print("Parsed columns:", next(reader))
+          PY
 
       - name: Skip validation if no repos succeeded
         if: steps.filter-csv.outputs.count == '0'
@@ -737,105 +619,4 @@ jobs:
           retention-days: 30
           if-no-files-found: warn
 
-  monitor:
-    name: Monitoring roll-up
-    runs-on: ${{ startsWith(inputs.runner_label, '[') && fromJson(inputs.runner_label) || inputs.runner_label }}
-    timeout-minutes: 50400
-    needs: [migrate, validate]
-    environment: ${{ inputs.environment }}
-    if: ${{ always()
-      && inputs.run_monitoring == 'true'
-      && (needs.migrate.result == 'success' || (needs.migrate.result == 'skipped' && inputs.run_migration == 'false'))
-      && (needs.validate.result == 'success' || (needs.validate.result == 'skipped' && inputs.run_post_validation == 'false')) }}
-    steps:
-      - name: Install dependencies (python3)
-        if: ${{ inputs.runner_label == 'ubuntu-latest' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          command -v python3 >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y python3; }
-
-      - name: Download migration output CSV
-        uses: actions/download-artifact@v6
-        with:
-          name: migration-output-csv-${{ github.run_id }}
-          path: mon-migrate
-        continue-on-error: true
-
-      - name: Download validation results
-        uses: actions/download-artifact@v6
-        with:
-          name: validation-results-${{ github.run_id }}
-          path: mon-validate
-        continue-on-error: true
-
-      - name: Build consolidated monitoring report
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import csv, glob, os
-          from pathlib import Path
-
-          summary = Path(os.environ["GITHUB_STEP_SUMMARY"])
-          def w(line=""):
-            with summary.open("a", encoding="utf-8") as fh:
-              fh.write(line + "\n")
-
-          w("## 📡 Migration Monitoring Roll-up")
-          w()
-          w(f"- **Migration result:** `{os.environ.get('MIGRATE_RESULT','unknown')}`")
-          w(f"- **Validation result:** `{os.environ.get('VALIDATE_RESULT','unknown')}`")
-          w()
-
-          mig = sorted(glob.glob("mon-migrate/repo_migration_output-*.csv"))
-          out_rows = []
-          success = failure = other = 0
-          if mig:
-            with open(mig[-1], newline="", encoding="utf-8") as fh:
-              for r in csv.reader(fh):
-                if not r or r[0].strip().lower() in ("project-key",""): continue
-                cells = [c.strip().strip('"') for c in r]
-                status = cells[6] if len(cells) > 6 else ""
-                if status.lower().startswith("success"): success += 1
-                elif status.lower().startswith("failure"): failure += 1
-                else: other += 1
-                out_rows.append(cells)
-
-          w("### 📊 Totals")
-          w(f"- ✅ Success: **{success}**")
-          w(f"- ❌ Failure: **{failure}**")
-          w(f"- ⏳ Other/Pending: **{other}**")
-          w()
-
-          if out_rows:
-            w("### 📌 Per-repo state")
-            w("| Project Key | BBS Repo | GitHub Org | GitHub Repo | Status |")
-            w("|-|-|-|-|-|")
-            for c in out_rows:
-              pk = c[0] if len(c)>0 else ""
-              repo = c[2] if len(c)>2 else ""
-              org = c[3] if len(c)>3 else ""
-              grepo = c[4] if len(c)>4 else ""
-              status = c[6] if len(c)>6 else ""
-              icon = "✅" if status.lower().startswith("success") else ("❌" if status.lower().startswith("failure") else "⏳")
-              w(f"| `{pk}` | `{repo}` | `{org}` | `{grepo}` | {icon} {status or 'Unknown'} |")
-          else:
-            w("> [!CAUTION]")
-            w("> No migration output CSV was available to monitor.")
-
-          rep = Path("monitoring-report.md")
-          rep.write_text(summary.read_text(encoding="utf-8"), encoding="utf-8")
-          PY
-        env:
-          MIGRATE_RESULT: ${{ needs.migrate.result }}
-          VALIDATE_RESULT: ${{ needs.validate.result }}
-
-      - name: Upload monitoring report
-        if: always()
-        uses: actions/upload-artifact@v6
-        with:
-          name: monitoring-report-${{ github.run_id }}
-          path: monitoring-report.md
-          retention-days: 30
-          if-no-files-found: warn
+  
