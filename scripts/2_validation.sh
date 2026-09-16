@@ -298,7 +298,6 @@ strip_quotes() {
 [[ -s "$CSV_PATH" ]] || { echo "[ERROR] CSV has no rows: $CSV_PATH" | tee -a "$LOG_FILE"; exit 1; }
 
 # Validate header and build column index
-REQUIRED_COLUMNS=(project-key project-name repo github_org github_repo)
 IFS= read -r HEADER_LINE < "$CSV_PATH"
 
 # Remove CRLF and UTF-8 BOM from the header.
@@ -309,38 +308,45 @@ mapfile -t HEADER_FIELDS < <(parse_csv_line "$HEADER_LINE")
 
 declare -A COLIDX=()
 
-for idx in "${!HEADER_FIELDS[@]}"; do
-  name="${HEADER_FIELDS[$idx]}"
+# Accept common header name variants for flexibility
+declare -A HEADER_VARIANTS
+HEADER_VARIANTS["project-key"]="project-key project_key projectkey project"
+HEADER_VARIANTS["repo"]="repo repository repo_slug repo-slug repository_name repository-name slug"
+HEADER_VARIANTS["github_org"]="github_org github-org githuborg org github_organization github-organization"
+HEADER_VARIANTS["github_repo"]="github_repo github-repo githubrepo github-repository github-repo-name github_repo_name"
 
-  # Remove quotes, CR, BOM and surrounding whitespace.
-  name="${name%$'\r'}"
+# Normalize and map header fields to canonical column names
+for idx in "${!HEADER_FIELDS[@]}"; do
+  raw="${HEADER_FIELDS[$idx]}"
+  name="${raw%$'\r'}"
   name="${name#$'\xEF\xBB\xBF'}"
   name="${name#\"}"
   name="${name%\"}"
+  # trim
   name="${name#"${name%%[![:space:]]*}"}"
   name="${name%"${name##*[![:space:]]}"}"
+  name_lc="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')"
 
-  COLIDX["$name"]="$idx"
+  for canon in "project-key" "repo" "github_org" "github_repo"; do
+    for alias in ${HEADER_VARIANTS[$canon]}; do
+      if [[ "$name_lc" == "$alias" ]]; then
+        COLIDX["$canon"]="$idx"
+      fi
+    done
+  done
 done
 
+# Ensure required canonical columns exist. project-name is optional.
 missing_cols=()
-for col in "${REQUIRED_COLUMNS[@]}"; do
-  if [[ ! -v "COLIDX[$col]" ]]; then
+for col in "project-key" "repo" "github_org" "github_repo"; do
+  if [[ -z "${COLIDX[$col]:-}" ]]; then
     missing_cols+=("$col")
   fi
 done
-
 if (( ${#missing_cols[@]} > 0 )); then
   echo "CSV header detected: $(printf '%s|' "${HEADER_FIELDS[@]}")" >&2
   echo "Missing required column(s): ${missing_cols[*]}" >&2
   exit 1
-fi
-missing_cols=()
-for col in "${REQUIRED_COLUMNS[@]}"; do
-  [[ -n "${COLIDX[$col]:-}" ]] || missing_cols+=("$col")
-done
-if [[ ${#missing_cols[@]} -gt 0 ]]; then
-  echo "Missing required column(s): ${missing_cols[*]}" >&2; exit 1
 fi
 
 summary_csv="validation-summary-$(date +'%Y%m%d-%H%M%S').csv"
