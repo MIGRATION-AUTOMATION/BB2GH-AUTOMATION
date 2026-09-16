@@ -344,9 +344,63 @@ for col in "project-key" "repo" "github_org" "github_repo"; do
   fi
 done
 if (( ${#missing_cols[@]} > 0 )); then
-  echo "CSV header detected: $(printf '%s|' "${HEADER_FIELDS[@]}")" >&2
-  echo "Missing required column(s): ${missing_cols[*]}" >&2
-  exit 1
+  # Try heuristics: substring matching for common header formats (spaces, capitals, etc.)
+  for idx in "${!HEADER_FIELDS[@]}"; do
+    raw_i="${HEADER_FIELDS[$idx]}"
+    name_i="${raw_i%$'\r'}"
+    name_i="${name_i#$'\xEF\xBB\xBF'}"
+    name_i="${name_i#\"}"
+    name_i="${name_i%\"}"
+    # trim
+    name_i="${name_i#\"}"
+    name_i="${name_i%\"}"
+    name_i_lc="$(printf '%s' "$name_i" | tr '[:upper:]' '[:lower:]')"
+
+    if [[ -z "${COLIDX[project-key]:-}" && "$name_i_lc" == *project* ]]; then
+      COLIDX["project-key"]="$idx"
+      continue
+    fi
+    if [[ -z "${COLIDX[repo]:-}" && "$name_i_lc" == *repo* && "$name_i_lc" != *github* ]]; then
+      COLIDX["repo"]="$idx"
+      continue
+    fi
+    if [[ -z "${COLIDX[github_org]:-}" && "$name_i_lc" == *github* && ( "$name_i_lc" == *org* || "$name_i_lc" == *owner* || "$name_i_lc" == *account* || "$name_i_lc" == *organization* ) ]]; then
+      COLIDX["github_org"]="$idx"
+      continue
+    fi
+    if [[ -z "${COLIDX[github_repo]:-}" && "$name_i_lc" == *github* && ( "$name_i_lc" == *repo* || "$name_i_lc" == *repository* || "$name_i_lc" == *name* ) ]]; then
+      COLIDX["github_repo"]="$idx"
+      continue
+    fi
+  done
+
+  # Re-evaluate missing columns after heuristics
+  missing_cols=()
+  for col in "project-key" "repo" "github_org" "github_repo"; do
+    if [[ -z "${COLIDX[$col]:-}" ]]; then
+      missing_cols+=("$col")
+    fi
+  done
+
+  # Positional fallback for common exported CSVs (project, project-name, repo, github_org, github_repo, ...)
+  if (( ${#missing_cols[@]} > 0 )) && (( ${#HEADER_FIELDS[@]} >= 5 )); then
+    COLIDX["project-key"]=${COLIDX["project-key"]:-0}
+    COLIDX["repo"]=${COLIDX["repo"]:-2}
+    COLIDX["github_org"]=${COLIDX["github_org"]:-3}
+    COLIDX["github_repo"]=${COLIDX["github_repo"]:-4}
+    missing_cols=()
+    for col in "project-key" "repo" "github_org" "github_repo"; do
+      if [[ -z "${COLIDX[$col]:-}" ]]; then
+        missing_cols+=("$col")
+      fi
+    done
+  fi
+
+  if (( ${#missing_cols[@]} > 0 )); then
+    echo "CSV header detected: $(printf '%s|' "${HEADER_FIELDS[@]}")" >&2
+    echo "Missing required column(s): ${missing_cols[*]}" >&2
+    exit 1
+  fi
 fi
 
 summary_csv="validation-summary-$(date +'%Y%m%d-%H%M%S').csv"
@@ -516,6 +570,7 @@ validate_repo() {
 
 # Launch all repos in parallel
 declare -a PIDS=() OUTFILES=()
+# Filter out non-CSV or log lines (common in runner artifacts) before parsing rows
 while IFS= read -r line; do
   if [[ -z "${line//[[:space:]]/}" ]]; then
     continue
@@ -525,6 +580,17 @@ while IFS= read -r line; do
   bbsRepoSlug="$(strip_quotes "${F[${COLIDX[repo]}]:-}")"
   ghOrg="$(strip_quotes "${F[${COLIDX[github_org]}]:-}")"
   ghRepo="$(strip_quotes "${F[${COLIDX[github_repo]}]:-}")"
+  # If canonical header mapping produced empty values, attempt a positional fallback
+  if [[ -z "$bbsProjectKey" || -z "$bbsRepoSlug" || -z "$ghOrg" || -z "$ghRepo" ]]; then
+    if (( ${#F[@]} >= 5 )); then
+      # common layout: project-key, project-name, repo, github_org, github_repo, ...
+      bbsProjectKey="$(strip_quotes "${F[0]}")"
+      bbsRepoSlug="$(strip_quotes "${F[2]}")"
+      ghOrg="$(strip_quotes "${F[3]}")"
+      ghRepo="$(strip_quotes "${F[4]}")"
+    fi
+  fi
+
   if [[ -z "$bbsProjectKey" || -z "$bbsRepoSlug" || -z "$ghOrg" || -z "$ghRepo" ]]; then
     log_warning "Skipping malformed CSV row (${#F[@]} field(s)): ${line}"
     continue
