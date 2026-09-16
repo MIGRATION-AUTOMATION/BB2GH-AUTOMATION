@@ -32,6 +32,10 @@ done
 COMMIT_CHECK="${COMMIT_CHECK:-true}"
 FAIL_ON_VALIDATION_FAILURES="${FAIL_ON_VALIDATION_FAILURES:-false}"
 
+# Pagination / validation tuning (match 2_validation.ps1)
+BBS_COMMIT_PAGE_SIZE=${BBS_COMMIT_PAGE_SIZE:-1000}
+MAX_COMMIT_PAGES=${MAX_COMMIT_PAGES:-5}
+MAX_VALIDATION_BRANCHES=${MAX_VALIDATION_BRANCHES:-10}
 LOG_FILE="validation-log-$(date +'%Y%m%d-%H%M%S').txt"
 
 C_GREEN='\033[0;32m'; C_YELLOW='\033[1;33m'; C_BLUE='\033[0;34m'; C_RED='\033[0;31m'; C_NC='\033[0m'
@@ -201,6 +205,34 @@ get_bbs_commit_count() {
   echo "$total"
 }
 
+# Returns the number of pages for commits on BBS for a branch (stops after MAX_COMMIT_PAGES+1)
+get_bbs_commit_pagecount() {
+  local projectKey="$1" repoSlug="$2" branch="$3"
+  local start=0 page=0 encProjectKey encRepoSlug encBranch resp nextStart isLast
+  encProjectKey="$(urlencode_uri "$projectKey")"
+  encRepoSlug="$(urlencode_uri "$repoSlug")"
+  encBranch="$(urlencode_uri "$branch")"
+  while :; do
+    resp="$(curl_json "${BASE_URL}/rest/api/1.0/projects/${encProjectKey}/repos/${encRepoSlug}/commits?until=${encBranch}&limit=${BBS_COMMIT_PAGE_SIZE}&start=${start}")"
+    page=$((page+1))
+    isLast="$(echo "$resp" | jq -r '.isLastPage' 2>/dev/null || echo true)"
+    if (( page > MAX_COMMIT_PAGES )); then
+      printf '%s' "$page"
+      return 0
+    fi
+    if [[ "$isLast" == "true" ]]; then
+      printf '%s' "$page"
+      return 0
+    fi
+    nextStart="$(echo "$resp" | jq -r '.nextPageStart // empty' 2>/dev/null || true)"
+    if [[ -z "$nextStart" ]]; then
+      printf '%s' "$page"
+      return 0
+    fi
+    start="$nextStart"
+  done
+}
+
 get_gh_commit_count() {
   local org="$1" repo="$2" branch="$3"
   local total=0 page=1 per=100 encBranch; encBranch="$(urlencode_uri "$branch")"
@@ -312,7 +344,7 @@ if [[ ${#missing_cols[@]} -gt 0 ]]; then
 fi
 
 summary_csv="validation-summary-$(date +'%Y%m%d-%H%M%S').csv"
-echo "github_org,github_repo,bbs_project_key,bbs_repo,branch_count_bbs,branch_count_gh,branch_count_match,commits_match_all,shas_match_all,gh_notes" > "$summary_csv"
+echo "github_org,github_repo,bbs_project_key,bbs_repo,branch_count_bbs,branch_count_gh,branch_count_match,default_branch_bbs,default_branch_gh,sha_bbs,sha_gh,sha_match,notes" > "$summary_csv"
 
 echo "==> Starting validation..."
 
@@ -375,67 +407,92 @@ validate_repo() {
       echo "✅ No extra branches found"
     fi
 
-    # D — Commit count + SHA comparison
-    local commitsMatchAll="false" shasMatchAll="false"
+    # D — Commit count + SHA comparison (pagination-aware)
+    local shaMatch="true" notes=""
     if [[ "${COMMIT_CHECK}" != "true" ]]; then
-      commitsMatchAll="true"; shasMatchAll="true"
       echo "ℹ️ COMMIT_CHECK=false - skipping per-branch commit/SHA comparison"
     elif [[ "$ghExists" == "yes" && "${#bbsSHAmap[@]}" -gt 0 && "${#ghSHAmap[@]}" -gt 0 ]]; then
-      local ghDefault bbsDefault validation_branch=""
+      local ghDefault bbsDefault
       ghDefault="$(gh api "/repos/${ghOrg}/${ghRepo}" --jq '.default_branch' 2>/dev/null || true)"
       bbsDefault="$(curl_json "${BASE_URL}/rest/api/1.0/projects/$(urlencode_uri "$bbsProjectKey")/repos/$(urlencode_uri "$bbsRepoSlug")/branches/default" 2>/dev/null | jq -r '.displayId // empty' 2>/dev/null || true)"
-      if [[ -n "$ghDefault" && ( -n "${ghSHAmap[$ghDefault]:-}" || -n "${bbsSHAmap[$ghDefault]:-}" ) ]]; then
-        validation_branch="$ghDefault"
-      elif [[ -n "$bbsDefault" && ( -n "${ghSHAmap[$bbsDefault]:-}" || -n "${bbsSHAmap[$bbsDefault]:-}" ) ]]; then
-        validation_branch="$bbsDefault"
-      fi
 
+      # Select branches from BBS (default first), up to MAX_VALIDATION_BRANCHES
       local -a branches_to_check=()
+      if [[ -n "$bbsDefault" ]]; then
+        branches_to_check+=("$bbsDefault")
+      fi
       local name
-      [[ -n "$validation_branch" ]] && branches_to_check+=("$validation_branch")
-      for name in "${!ghSHAmap[@]}"; do
-        (( ${#branches_to_check[@]} >= 10 )) && break
-        [[ "$name" == "$validation_branch" ]] && continue
+      for name in "${!bbsSHAmap[@]}"; do
+        (( ${#branches_to_check[@]} >= MAX_VALIDATION_BRANCHES )) && break
+        [[ "$name" == "$bbsDefault" ]] && continue
         branches_to_check+=("$name")
       done
-      if (( bbsBranchCount > 10 || ghBranchCount > 10 )); then
-        echo "ℹ️ Commit validation running only for first ${#branches_to_check[@]} branches (default branch first, max 10)"
-      elif (( ${#branches_to_check[@]} > 0 )); then
-        echo "ℹ️ Commit validation covering ${#branches_to_check[@]} branch(es) (default branch first, max 10)"
+
+      if (( ${#branches_to_check[@]} > 0 )); then
+        if (( bbsBranchCount > MAX_VALIDATION_BRANCHES || ghBranchCount > MAX_VALIDATION_BRANCHES )); then
+          echo "ℹ️ Commit validation running only for first ${#branches_to_check[@]} branches (default branch first, max ${MAX_VALIDATION_BRANCHES})"
+        else
+          echo "ℹ️ Commit validation covering ${#branches_to_check[@]} branch(es) (default branch first, max ${MAX_VALIDATION_BRANCHES})"
+        fi
       else
         echo "ℹ️ Could not determine any branch for commit/SHA check"
       fi
 
-      if (( ${#branches_to_check[@]} > 0 )); then
-        commitsMatchAll="true"; shasMatchAll="true"
-        local br
-        for br in "${branches_to_check[@]}"; do
-          [[ -z "$br" ]] && continue
-          if [[ -z "${ghSHAmap[$br]:-}" ]]; then
-            echo "Branch '$br': missing in GitHub branches list ❌ Not Matching"
-            commitsMatchAll="false"; shasMatchAll="false"; continue
+      local br
+      for br in "${branches_to_check[@]}"; do
+        [[ -z "$br" ]] && continue
+        if [[ -z "${ghSHAmap[$br]:-}" ]]; then
+          echo "Branch '$br': missing in GitHub branches list ❌ Not Matching"
+          shaMatch="false"; continue
+        fi
+        if [[ -z "${bbsSHAmap[$br]:-}" ]]; then
+          echo "Branch '$br': missing in Bitbucket branches list ❌ Not Matching"
+          shaMatch="false"; continue
+        fi
+
+        # Decide validation mode based on BBS pagination
+        pageCount="$(get_bbs_commit_pagecount "$bbsProjectKey" "$bbsRepoSlug" "$br" )"
+        local validation_mode="FULL_COMMIT_COUNT_AND_SHA"
+        if [[ -z "$pageCount" ]]; then
+          echo "ℹ️ BBS pagination detection failed for branch '$br' — falling back to FULL_COMMIT_COUNT_AND_SHA"
+          notes+="BBS pagination detection failed for branch $br; "
+        else
+          if (( pageCount > MAX_COMMIT_PAGES )); then
+            validation_mode="SHA_ONLY"
+            echo "ℹ️ BBS pages > ${MAX_COMMIT_PAGES}. Validation mode: LATEST SHA ONLY"
+          else
+            validation_mode="FULL_COMMIT_COUNT_AND_SHA"
+            echo "ℹ️ BBS pages <= ${MAX_COMMIT_PAGES}. Validation mode: FULL COMMIT COUNT + SHA"
           fi
-          if [[ -z "${bbsSHAmap[$br]:-}" ]]; then
-            echo "Branch '$br': missing in Bitbucket branches list ❌ Not Matching"
-            commitsMatchAll="false"; shasMatchAll="false"; continue
-          fi
+        fi
+
+        # Latest SHAs (from branch-list responses)
+        local bbsSha="${bbsSHAmap[$br]:-}" ghSha="${ghSHAmap[$br]:-}"
+        local shaOk="false"
+        [[ -n "$ghSha" && "$ghSha" == "$bbsSha" ]] && shaOk="true"
+        if [[ "$shaOk" == "false" ]]; then shaMatch="false"; fi
+        echo "Branch '$br': BBS SHA=${bbsSha} | GitHub SHA=${ghSha} | $(status_marker "$shaOk")"
+
+        # Full commit count only when validation_mode is FULL_COMMIT_COUNT_AND_SHA
+        if [[ "$validation_mode" == "FULL_COMMIT_COUNT_AND_SHA" ]]; then
           local bbsCount ghCount countOk
           bbsCount="$(get_bbs_commit_count "$bbsProjectKey" "$bbsRepoSlug" "$br")"
           ghCount="$(get_gh_commit_count "$ghOrg" "$ghRepo" "$br")"
           countOk="false"; [[ "$bbsCount" == "$ghCount" ]] && countOk="true"
-          [[ "$countOk" == "false" ]] && commitsMatchAll="false"
+          if [[ "$countOk" == "false" ]]; then shaMatch="false"; fi
           echo "Branch '$br': BBS Commits=${bbsCount} | GitHub Commits=${ghCount} | $(status_marker "$countOk")"
+        else
+          echo "Full commit count SKIPPED on BOTH BBS and GitHub because BBS has > ${MAX_COMMIT_PAGES} pages."
+        fi
 
-          local bbsSha="${bbsSHAmap[$br]:-}" ghSha="${ghSHAmap[$br]:-}"
-          local shaOk="false"
-          [[ -n "$ghSha" && "$ghSha" == "$bbsSha" ]] && shaOk="true"
-          [[ "$shaOk" == "false" ]] && shasMatchAll="false"
-          echo "Branch '$br': BBS SHA=${bbsSha} | GitHub SHA=${ghSha} | $(status_marker "$shaOk")"
-        done
-      fi
+        # Keep latest SHA values for default branch
+        if [[ "$br" == "$bbsDefault" ]]; then
+          shaBbs="$bbsSha"; shaGh="$ghSha"
+        fi
+      done
     fi
 
-    local gh_notes=""
+    local gh_notes="${notes}"
     if [[ "$ghExists" == "no" ]]; then
       gh_notes="repo not found or no access"
     elif [[ "$ghBranchCount" -eq 0 && "$bbsBranchCount" -gt 0 ]]; then
@@ -444,10 +501,10 @@ validate_repo() {
 
     echo "✅ Validation completed for: ${ghOrg}/${ghRepo}"
     # Write the CSV row as a sentinel line prefixed with CSV: so we can extract it
-    printf 'CSV:%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
+    printf 'CSV:%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
       "$ghOrg" "$ghRepo" "$bbsProjectKey" "$bbsRepoSlug" \
       "$bbsBranchCount" "$ghBranchCount" "$branchCountOk" \
-      "$commitsMatchAll" "$shasMatchAll" "$gh_notes"
+      "${bbsDefault}" "${ghDefault}" "${shaBbs:-}" "${shaGh:-}" "${shaMatch}" "${gh_notes}"
   } > "$out_file" 2>&1
 }
 
@@ -491,18 +548,19 @@ echo "[$(date)] All validations from CSV completed" | tee -a "$LOG_FILE"
 # Markdown table (name matches the summary CSV for easy correlation)
 md="${summary_csv%.csv}.md"
 {
-  echo "| GitHub Repo | BBS Repo | Branches (BBS/GH) | Count ✓ | Commits ✓ | SHAs ✓ | Notes |"
-  echo "|-|-|-|-|-|-|-|"
+  echo "| GitHub Repo | BBS Repo | Branches (BBS/GH) | Count ✓ | Default (BBS/GH) | SHA BBS | SHA GH | SHA ✓ | Notes |"
+  echo "|-|-|-|-|-|-|-|-|-|"
   # Read rows directly from the CSV file (no pipe → no subshell surprises)
-  while IFS=',' read -r ghOrg ghRepo bbsKey bbsRepo bcB ghC bcOk commitsOk shaOk notes; do
+  while IFS=',' read -r ghOrg ghRepo bbsKey bbsRepo bcB ghC bcOk defaultBbs defaultGh shaB shaG shaOk notes; do
     # Skip empty lines
     [[ -z "$ghOrg" && -z "$ghRepo" ]] && continue
-    printf "| %s/%s | %s/%s | %s/%s | %s | %s | %s | %s |\n" \
+    printf "| %s/%s | %s/%s | %s/%s | %s | %s/%s | %s | %s | %s |\n" \
       "$ghOrg" "$ghRepo" \
       "$bbsKey" "$bbsRepo" \
       "$bcB" "$ghC" \
       "$( [[ "$bcOk" == "true" ]] && echo "✅" || echo "❌" )" \
-      "$( [[ "$commitsOk" == "true" ]] && echo "✅" || echo "❌" )" \
+      "${defaultBbs}" "${defaultGh}" \
+      "${shaB}" "${shaG}" \
       "$( [[ "$shaOk" == "true" ]] && echo "✅" || echo "❌" )" \
       "${notes}"
   done < <(tail -n +2 "$summary_csv")
@@ -512,7 +570,8 @@ cat ${md}
 echo "======================Completed==========================="
 
 total_validated=$(awk -F',' 'NR>1{c++} END{print c+0}' "$summary_csv")
-passed=$(awk -F',' 'NR>1 && $7=="true" && $8=="true" && $9=="true"{c++} END{print c+0}' "$summary_csv")
+# Passed if branch_count_match ($7) AND sha_match ($12) are true
+passed=$(awk -F',' 'NR>1 && $7=="true" && $12=="true"{c++} END{print c+0}' "$summary_csv")
 failed=$(( total_validated - passed ))
 
 if (( total_validated == 0 )); then
@@ -521,10 +580,10 @@ elif (( failed == 0 )); then
   echo "::notice::All ${total_validated} repositories validated successfully (branches, commits and SHAs match)"
 elif (( passed == 0 )); then
   echo "::error::All ${total_validated} repositories have validation discrepancies"
-  awk -F',' 'NR>1 && !($7=="true" && $8=="true" && $9=="true"){printf "::error::Validation discrepancy: %s/%s (%s)\n",$1,$2,$10}' "$summary_csv"
+  awk -F',' 'NR>1 && !($7=="true" && $12=="true"){printf "::error::Validation discrepancy: %s/%s (%s)\n",$1,$2,$13}' "$summary_csv"
 else
   echo "::warning::Validation completed with discrepancies: ${passed} matched, ${failed} with issues (of ${total_validated})"
-  awk -F',' 'NR>1 && !($7=="true" && $8=="true" && $9=="true"){printf "::warning::Validation discrepancy: %s/%s (%s)\n",$1,$2,$10}' "$summary_csv"
+  awk -F',' 'NR>1 && !($7=="true" && $12=="true"){printf "::warning::Validation discrepancy: %s/%s (%s)\n",$1,$2,$13}' "$summary_csv"
 fi
 
 if [[ "$FAIL_ON_VALIDATION_FAILURES" == "true" && "$failed" -gt 0 ]]; then
