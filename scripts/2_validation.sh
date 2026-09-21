@@ -334,18 +334,18 @@ mapfile -t HEADER_FIELDS < <(parse_csv_line "${HEADER_LINE}")
 declare -A COLIDX=()
 for idx in "${!HEADER_FIELDS[@]}"; do
   raw="${HEADER_FIELDS[$idx]}"
-  # normalize: lowercase, trim quotes/spaces
-  name="${raw%"}"; name="${name#"}"
-  name="${name,,}"
-  name="${name// / }"
-  name="${name//\t/ }"
-  name="${name// / }"
-  name="${name//__/_}"
-  name="$(echo "$name" | tr -d '\r')"
+  # normalize: trim surrounding quotes, remove CR, lowercase, trim spaces
+  name="$raw"
+  [[ "$name" == \"* ]] && name="${name#\"}"
+  [[ "$name" == *\" ]] && name="${name%\"}"
+  name="${name//$'\r'/}"
+  name="$(echo "$name" | tr '[:upper:]' '[:lower:]')"
+  name="${name#${name%%[![:space:]]*}}"
+  name="${name%${name##*[![:space:]]}}"
   for canon in "${!HEADER_VARIANTS[@]}"; do
     IFS='|' read -r -a aliases <<< "${HEADER_VARIANTS[$canon]}"
     for a in "${aliases[@]}"; do
-      if [[ "$name" =~ ^$a$ ]]; then
+      if [[ "$name" == "$a" ]]; then
         COLIDX[$canon]="$idx"
         break 2
       fi
