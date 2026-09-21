@@ -319,16 +319,43 @@ strip_quotes() {
 [[ -f "$CSV_PATH" ]] || { echo "[ERROR] CSV file not found: $CSV_PATH" | tee -a "$LOG_FILE"; exit 1; }
 [[ -s "$CSV_PATH" ]] || { echo "[ERROR] CSV has no rows: $CSV_PATH" | tee -a "$LOG_FILE"; exit 1; }
 
-# Validate header and build column index
+# Validate header and build column index (accept many header variants)
 REQUIRED_COLUMNS=(project-key project-name repo github_org github_repo)
+declare -A HEADER_VARIANTS=()
+# canonical -> comma-separated aliases (lowercased)
+HEADER_VARIANTS[project-key]='project-key|project_key|project key|project|projectkey'
+HEADER_VARIANTS[project-name]='project-name|project_name|project name|name|projectname'
+HEADER_VARIANTS[repo]='repo|repository|repo-slug|repo_slug|slug'
+HEADER_VARIANTS[github_org]='github_org|github-org|github org|org|github_org'
+HEADER_VARIANTS[github_repo]='github_repo|github-repo|github repo|githubrepo|repo_name'
+
 read -r HEADER_LINE < "$CSV_PATH"
 mapfile -t HEADER_FIELDS < <(parse_csv_line "${HEADER_LINE}")
 declare -A COLIDX=()
 for idx in "${!HEADER_FIELDS[@]}"; do
-  name="${HEADER_FIELDS[$idx]}"
-  name="${name%\"}"; name="${name#\"}"
-  COLIDX["$name"]="$idx"
+  raw="${HEADER_FIELDS[$idx]}"
+  # normalize: lowercase, trim quotes/spaces
+  name="${raw%"}"; name="${name#"}"
+  name="${name,,}"
+  name="${name// / }"
+  name="${name//\t/ }"
+  name="${name// / }"
+  name="${name//__/_}"
+  name="$(echo "$name" | tr -d '\r')"
+  for canon in "${!HEADER_VARIANTS[@]}"; do
+    IFS='|' read -r -a aliases <<< "${HEADER_VARIANTS[$canon]}"
+    for a in "${aliases[@]}"; do
+      if [[ "$name" =~ ^$a$ ]]; then
+        COLIDX[$canon]="$idx"
+        break 2
+      fi
+    done
+  done
+  # if no alias matched, store under raw trimmed name
+  COLIDX["$raw"]="$idx"
 done
+
+# Ensure required columns exist after alias mapping
 missing_cols=()
 for col in "${REQUIRED_COLUMNS[@]}"; do
   [[ -n "${COLIDX[$col]:-}" ]] || missing_cols+=("$col")
@@ -504,7 +531,8 @@ validate_repo() {
 # Launch all repos in parallel
 declare -a PIDS=() OUTFILES=()
 while IFS= read -r line; do
-  if [[ -z "${line//[[:space:]]/}" ]]; then
+  # Skip empty lines and non-CSV artifact lines (no comma)
+  if [[ -z "${line//[[:space:]]/}" || ! "$line" =~ , ]]; then
     continue
   fi
   mapfile -t F < <(parse_csv_line "$line")
