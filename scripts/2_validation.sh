@@ -203,6 +203,53 @@ get_gh_branches_with_shas() {
   gh api "/repos/${org}/${repo}/branches" --paginate | jq -r '.[] | [.name, .commit.sha] | @tsv'
 }
 
+get_gh_commit_count() {
+  local org="$1" repo="$2" branch="$3"
+  local page=1 per_page=100 count=0
+  local url="/repos/${org}/${repo}/commits?sha=$(urlencode_uri "$branch")&per_page=${per_page}&page=${page}"
+
+  while :; do
+    local resp
+    resp="$(gh api "$url" 2>/dev/null || true)"
+    [[ -z "$resp" ]] && break
+    local batch_size
+    batch_size="$(printf '%s\n' "$resp" | jq 'length' 2>/dev/null || echo 0)"
+    count=$((count + batch_size))
+    if (( batch_size < per_page )); then
+      break
+    fi
+    page=$((page + 1))
+    url="/repos/${org}/${repo}/commits?sha=$(urlencode_uri "$branch")&per_page=${per_page}&page=${page}"
+  done
+
+  printf '%s' "$count"
+}
+
+get_bbs_commit_count() {
+  local projectKey="$1" repoSlug="$2" branch="$3"
+  local encProjectKey encRepoSlug encBranch start=0 count=0
+  encProjectKey="$(urlencode_uri "$projectKey")"
+  encRepoSlug="$(urlencode_uri "$repoSlug")"
+  encBranch="$(urlencode_uri "refs/heads/${branch}")"
+
+  while :; do
+    local resp
+    resp="$(curl_json "${BASE_URL}/rest/api/1.0/projects/${encProjectKey}/repos/${encRepoSlug}/commits?until=${encBranch}&limit=100&start=${start}" 2>/dev/null || true)"
+    [[ -z "$resp" || "$resp" == "null" ]] && break
+    local batch_size
+    batch_size="$(printf '%s\n' "$resp" | jq '.values | length' 2>/dev/null || echo 0)"
+    count=$((count + batch_size))
+    local isLast nextStart
+    isLast="$(printf '%s\n' "$resp" | jq -r '.isLastPage // false' 2>/dev/null)"
+    nextStart="$(printf '%s\n' "$resp" | jq -r '.nextPageStart // empty' 2>/dev/null)"
+    [[ "$isLast" == "true" ]] && break
+    [[ -z "$nextStart" ]] && break
+    start="$nextStart"
+  done
+
+  printf '%s' "$count"
+}
+
 status_marker() { # $1: ok|true|false
   [[ "$1" == "true" ]] && echo "✅ Matching" || echo "❌ Not Matching"
 }
