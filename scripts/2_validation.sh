@@ -214,7 +214,10 @@ echo "=================================================="
 echo "Using CSV: ${CSV_PATH}"
 echo "Using Bitbucket Base URL: ${BASE_URL}"
 
-# ---- CSV helpers (RFC 4180 compliant) -----------------------------------------
+# ---- CSV helpers (RFC 4180 compliant, delimiter-aware) ------------------------
+# CSV_DELIM is auto-detected from the header line below (comma or tab).
+CSV_DELIM=','
+
 parse_csv_line() {
   local line="$1"
   local -a fields=()
@@ -232,7 +235,7 @@ parse_csv_line() {
       else
         in_quotes=true
       fi
-    elif [[ "${char}" == ',' && "${in_quotes}" == false ]]; then
+    elif [[ "${char}" == "${CSV_DELIM}" && "${in_quotes}" == false ]]; then
       fields+=("${field}")
       field=""
     else
@@ -257,6 +260,18 @@ strip_quotes() {
 # Validate header and build column index
 REQUIRED_COLUMNS=(project-key project-name repo github_org github_repo)
 read -r HEADER_LINE < "$CSV_PATH"
+HEADER_LINE="${HEADER_LINE%$'\r'}"   # tolerate CRLF-terminated CSVs
+
+# Auto-detect the delimiter from the header row: tab-separated output (e.g. from
+# migration status CSVs) vs. comma-separated. Falls back to comma.
+if [[ "$HEADER_LINE" == *$'\t'* ]]; then
+  CSV_DELIM=$'\t'
+  log_info "Detected tab-delimited CSV input."
+else
+  CSV_DELIM=','
+  log_info "Detected comma-delimited CSV input."
+fi
+
 mapfile -t HEADER_FIELDS < <(parse_csv_line "${HEADER_LINE}")
 declare -A COLIDX=()
 for idx in "${!HEADER_FIELDS[@]}"; do
@@ -408,7 +423,12 @@ validate_repo() {
 # Launch all repos in parallel
 declare -a PIDS=() OUTFILES=()
 while IFS= read -r line; do
+  line="${line%$'\r'}"   # tolerate CRLF-terminated CSVs
   if [[ -z "${line//[[:space:]]/}" ]]; then
+    continue
+  fi
+  if [[ "$line" != *"${CSV_DELIM}"* ]]; then
+    log_warning "Skipping non-CSV line (no '${CSV_DELIM}' delimiter found — likely stray log output mixed into the file): ${line}"
     continue
   fi
   mapfile -t F < <(parse_csv_line "$line")
@@ -417,7 +437,7 @@ while IFS= read -r line; do
   ghOrg="$(strip_quotes "${F[${COLIDX[github_org]}]:-}")"
   ghRepo="$(strip_quotes "${F[${COLIDX[github_repo]}]:-}")"
   if [[ -z "$bbsProjectKey" || -z "$bbsRepoSlug" || -z "$ghOrg" || -z "$ghRepo" ]]; then
-    log_warning "Skipping malformed CSV row (${#F[@]} field(s)): ${line}"
+    log_warning "Skipping malformed CSV row (${#F[@]} field(s); project-key='${bbsProjectKey}' repo='${bbsRepoSlug}' github_org='${ghOrg}' github_repo='${ghRepo}'): ${line}"
     continue
   fi
   bbsRepoSlug="$(resolve_repo_slug "$bbsProjectKey" "$bbsRepoSlug")"
