@@ -328,78 +328,47 @@ validate_repo() {
     local bbsBranchCount="${#bbsSHAmap[@]}" ghBranchCount="${#ghSHAmap[@]}"
     local branchCountOk="false"; [[ "$bbsBranchCount" -eq "$ghBranchCount" ]] && branchCountOk="true"
     if [[ "$branchCountOk" == "true" ]]; then
-      echo "✅ Branch Count MATCHED | BBS=${bbsBranchCount} GitHub=${ghBranchCount}"
+      echo "Branch Count MATCHED | BBS=${bbsBranchCount} GitHub=${ghBranchCount}"
     else
-      echo "❌ Branch Count MISMATCH | BBS=${bbsBranchCount} GitHub=${ghBranchCount}"
+      echo "Branch Count MISMATCH | BBS=${bbsBranchCount} GitHub=${ghBranchCount}"
     fi
 
-    local missingInGH missingInBBS
-    missingInGH=$(comm -23 \
-      <(printf "%s\n" "${!bbsSHAmap[@]}" | sort) \
-      <(printf "%s\n" "${!ghSHAmap[@]}"  | sort) || true)
-    missingInBBS=$(comm -13 \
-      <(printf "%s\n" "${!bbsSHAmap[@]}" | sort) \
-      <(printf "%s\n" "${!ghSHAmap[@]}"  | sort) || true)
-    if [[ -n "$missingInGH" ]]; then
-      echo "❌ Branches missing in GitHub: $(echo "$missingInGH" | tr '\n' ' ' | sed 's/ *$//')"
-    else
-      echo "✅ No branches missing in GitHub"
-    fi
-    if [[ -n "$missingInBBS" ]]; then
-      echo "❌ Extra branches in GitHub (not in Bitbucket): $(echo "$missingInBBS" | tr '\n' ' ' | sed 's/ *$//')"
-    else
-      echo "✅ No extra branches found"
-    fi
-
-    # D — HEAD commit SHA comparison (no full commit-history counting)
     local shasMatchAll="false"
-    if [[ "${COMMIT_CHECK}" != "true" ]]; then
-      shasMatchAll="true"
-      echo "ℹ️ COMMIT_CHECK=false - skipping per-branch SHA comparison"
-    elif [[ "$ghExists" == "yes" && "${#bbsSHAmap[@]}" -gt 0 && "${#ghSHAmap[@]}" -gt 0 ]]; then
-      local ghDefault bbsDefault validation_branch=""
-      ghDefault="$(gh api "/repos/${ghOrg}/${ghRepo}" --jq '.default_branch' 2>/dev/null || true)"
-      bbsDefault="$(curl_json "${BASE_URL}/rest/api/1.0/projects/$(urlencode_uri "$bbsProjectKey")/repos/$(urlencode_uri "$bbsRepoSlug")/branches/default" 2>/dev/null | jq -r '.displayId // empty' 2>/dev/null || true)"
-      if [[ -n "$ghDefault" && ( -n "${ghSHAmap[$ghDefault]:-}" || -n "${bbsSHAmap[$ghDefault]:-}" ) ]]; then
-        validation_branch="$ghDefault"
-      elif [[ -n "$bbsDefault" && ( -n "${ghSHAmap[$bbsDefault]:-}" || -n "${bbsSHAmap[$bbsDefault]:-}" ) ]]; then
-        validation_branch="$bbsDefault"
-      fi
+    if [[ "${COMMIT_CHECK}" == "true" && "$ghExists" == "yes" && "${#bbsSHAmap[@]}" -gt 0 && "${#ghSHAmap[@]}" -gt 0 ]]; then
+      local commonBranches=() branch
+      while IFS= read -r branch; do
+        [[ -n "$branch" ]] && commonBranches+=("$branch")
+      done < <(comm -12 \
+        <(printf "%s\n" "${!bbsSHAmap[@]}" | sort) \
+        <(printf "%s\n" "${!ghSHAmap[@]}" | sort) )
 
-      local -a branches_to_check=()
-      local name
-      [[ -n "$validation_branch" ]] && branches_to_check+=("$validation_branch")
-      for name in "${!ghSHAmap[@]}"; do
-        (( ${#branches_to_check[@]} >= 10 )) && break
-        [[ "$name" == "$validation_branch" ]] && continue
-        branches_to_check+=("$name")
-      done
-      if (( bbsBranchCount > 10 || ghBranchCount > 10 )); then
-        echo "ℹ️ SHA validation running only for first ${#branches_to_check[@]} branches (default branch first, max 10)"
-      elif (( ${#branches_to_check[@]} > 0 )); then
-        echo "ℹ️ SHA validation covering ${#branches_to_check[@]} branch(es) (default branch first, max 10)"
-      else
-        echo "ℹ️ Could not determine any branch for SHA check"
-      fi
-
-      if (( ${#branches_to_check[@]} > 0 )); then
+      if (( ${#commonBranches[@]} > 0 )); then
         shasMatchAll="true"
-        local br
-        for br in "${branches_to_check[@]}"; do
-          [[ -z "$br" ]] && continue
-          if [[ -z "${ghSHAmap[$br]:-}" ]]; then
-            echo "Branch '$br': missing in GitHub branches list ❌ Not Matching"
-            shasMatchAll="false"; continue
+        for branch in "${commonBranches[@]}"; do
+          local bbsSha="${bbsSHAmap[$branch]:-}" ghSha="${ghSHAmap[$branch]:-}"
+          local bbsCommitCount=0 ghCommitCount=0 shaOk="false" commitOk="false"
+
+          echo "Validating branch '$branch' with FULL COMMIT COUNT + SHA"
+
+          if [[ -n "$bbsSha" && -n "$ghSha" && "$bbsSha" == "$ghSha" ]]; then
+            shaOk="true"
           fi
-          if [[ -z "${bbsSHAmap[$br]:-}" ]]; then
-            echo "Branch '$br': missing in Bitbucket branches list ❌ Not Matching"
-            shasMatchAll="false"; continue
+          echo "Branch '$branch': BBS SHA=${bbsSha:-empty} | GitHub SHA=${ghSha:-empty} | $( [[ "$shaOk" == "true" ]] && echo "MATCH" || echo "MISMATCH" )"
+
+          if [[ -n "${bbsSHAmap[$branch]:-}" ]]; then
+            bbsCommitCount="$(get_bbs_commit_count "${bbsProjectKey}" "${bbsRepoSlug}" "$branch")"
           fi
-          local bbsSha="${bbsSHAmap[$br]:-}" ghSha="${ghSHAmap[$br]:-}"
-          local shaOk="false"
-          [[ -n "$ghSha" && "$ghSha" == "$bbsSha" ]] && shaOk="true"
-          [[ "$shaOk" == "false" ]] && shasMatchAll="false"
-          echo "Branch '$br': BBS SHA=${bbsSha} | GitHub SHA=${ghSha} | $(status_marker "$shaOk")"
+          if [[ -n "${ghSHAmap[$branch]:-}" ]]; then
+            ghCommitCount="$(get_gh_commit_count "${ghOrg}" "${ghRepo}" "$branch")"
+          fi
+          if [[ "$bbsCommitCount" == "$ghCommitCount" ]]; then
+            commitOk="true"
+          fi
+          echo "Branch '$branch': BBS Commits=${bbsCommitCount} | GitHub Commits=${ghCommitCount} | $( [[ "$commitOk" == "true" ]] && echo "MATCH" || echo "MISMATCH" )"
+
+          if [[ "$shaOk" != "true" || "$commitOk" != "true" ]]; then
+            shasMatchAll="false"
+          fi
         done
       fi
     fi
@@ -411,7 +380,12 @@ validate_repo() {
       gh_notes="no branches on GH"
     fi
 
-    echo "✅ Validation completed for: ${ghOrg}/${ghRepo}"
+    local repo_result_label="[OK]"
+    if [[ "$branchCountOk" != "true" || "$shasMatchAll" != "true" ]]; then
+      repo_result_label="[FAIL]"
+    fi
+    echo "${repo_result_label} [1/2] ${bbsProjectKey}/${bbsRepoSlug} -> ${ghOrg}/${ghRepo} -- Branches: ${bbsBranchCount}/${ghBranchCount} SHA: $( [[ "$shasMatchAll" == "true" ]] && echo "match" || echo "mismatch" )"
+    echo "Validation completed for: ${ghOrg}/${ghRepo}"
     # Write the CSV row as a sentinel line prefixed with CSV: so we can extract it
     printf 'CSV:%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
       "$ghOrg" "$ghRepo" "$bbsProjectKey" "$bbsRepoSlug" \
