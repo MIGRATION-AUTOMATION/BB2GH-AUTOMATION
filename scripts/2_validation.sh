@@ -361,7 +361,13 @@ for col in "${REQUIRED_COLUMNS[@]}"; do
   [[ -n "${COLIDX[$col]:-}" ]] || missing_cols+=("$col")
 done
 if [[ ${#missing_cols[@]} -gt 0 ]]; then
-  echo "Missing required column(s): ${missing_cols[*]}" >&2; exit 1
+  log_warning "Header missing required column(s): ${missing_cols[*]}. Assuming headerless CSV and using positional columns: project-key,project-name,repo,github_org,github_repo"
+  # Fallback: assume CSV is headerless with columns in expected order
+  COLIDX[project-key]=0
+  COLIDX[project-name]=1
+  COLIDX[repo]=2
+  COLIDX[github_org]=3
+  COLIDX[github_repo]=4
 fi
 
 summary_csv="validation-summary-$(date +'%Y%m%d-%H%M%S').csv"
