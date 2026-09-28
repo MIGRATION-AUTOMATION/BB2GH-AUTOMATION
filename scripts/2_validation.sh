@@ -396,7 +396,7 @@ while IFS= read -r row || [[ -n "$row" ]]; do
   echo "✅ Validation completed for: ${ghOrg}/${ghRepo}" | tee -a "$LOG_FILE"
 
   echo "${ghOrg},${ghRepo},${bbsProjectKey},${bbsRepoSlug},${bbsBranchCount},${ghBranchCount},${branchCountOk},${defaultBranchBbs},${defaultBranchGh},${shaBbs},${shaGh},${shaMatch},${notes}" >> "$summary_csv"
-done
+done < <(tail -n +2 "$CSV_PATH")
 
 echo "[$(date)] All validations from CSV completed" | tee -a "$LOG_FILE"
 
@@ -423,19 +423,19 @@ cat ${md}
 echo "======================Completed==========================="
 
 total_validated=$(awk -F',' 'NR>1{c++} END{print c+0}' "$summary_csv")
-passed=$(awk -F',' 'NR>1 && $7=="true" && $8=="true" && $9=="true"{c++} END{print c+0}' "$summary_csv")
+passed=$(awk -F',' 'NR>1 && $7=="true" && $12=="true"{c++} END{print c+0}' "$summary_csv")
 failed=$(( total_validated - passed ))
 
 if (( total_validated == 0 )); then
   echo "::notice::No repositories were validated."
 elif (( failed == 0 )); then
-  echo "::notice::All ${total_validated} repositories validated successfully (branches, commits and SHAs match)"
+  echo "::notice::All ${total_validated} repositories validated successfully (branch count and latest SHA match)"
 elif (( passed == 0 )); then
   echo "::error::All ${total_validated} repositories have validation discrepancies"
-  awk -F',' 'NR>1 && !($7=="true" && $8=="true" && $9=="true"){printf "::error::Validation discrepancy: %s/%s (%s)\n",$1,$2,$10}' "$summary_csv"
+  awk -F',' 'NR>1 && !($7=="true" && $12=="true"){printf "::error::Validation discrepancy: %s/%s (%s)\n",$1,$2,$13}' "$summary_csv"
 else
   echo "::warning::Validation completed with discrepancies: ${passed} matched, ${failed} with issues (of ${total_validated})"
-  awk -F',' 'NR>1 && !($7=="true" && $8=="true" && $9=="true"){printf "::warning::Validation discrepancy: %s/%s (%s)\n",$1,$2,$10}' "$summary_csv"
+  awk -F',' 'NR>1 && !($7=="true" && $12=="true"){printf "::warning::Validation discrepancy: %s/%s (%s)\n",$1,$2,$13}' "$summary_csv"
 fi
 
 if [[ "$FAIL_ON_VALIDATION_FAILURES" == "true" && "$failed" -gt 0 ]]; then
