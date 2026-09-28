@@ -112,6 +112,10 @@ print(urllib.parse.quote(sys.argv[1]))
 PY
 }
 
+urlencode_uri() {
+  urlencode_py "$1"
+}
+
 declare -A SLUG_CACHE=()
 
 WARN_SLUG() { log_warning "$*" >&2; }
@@ -247,10 +251,46 @@ echo "github_org,github_repo,bbs_project_key,bbs_repo,branch_count_bbs,branch_co
 echo "==> Starting validation..."
 
 # Process rows
-tail -n +2 "$CSV_PATH" | while IFS=',' read -r bbsProjectKey bbsProjectName bbsRepoSlug bbsUrl _lc _rb _ab isArchived prCount ghOrg ghRepo _vis; do
+header="$(head -n 1 "$CSV_PATH")"
+IFS=',' read -r -a HEADER_COLS <<< "$header"
+declare -A HEADER_INDEX=()
+for i in "${!HEADER_COLS[@]}"; do
+  key="${HEADER_COLS[$i]//\"/}"
+  key="${key//$'\r'/}"
+  HEADER_INDEX["$key"]="$i"
+done
+
+while IFS= read -r row || [[ -n "$row" ]]; do
+  row="${row%$'\r'}"
+  if [[ -z "$row" ]]; then
+    continue
+  fi
+
+  IFS=',' read -r -a row_cols <<< "$row"
+
+  bbsProjectKey="${row_cols[${HEADER_INDEX[project-key]:-0}]:-}"
+  bbsRepoSlug="${row_cols[${HEADER_INDEX[repo]:-1}]:-}"
+  ghOrg="${row_cols[${HEADER_INDEX[github_org]:-${HEADER_INDEX[gh_org]:-0}}]:-}"
+  ghRepo="${row_cols[${HEADER_INDEX[github_repo]:-${HEADER_INDEX[gh_repo]:-1}}]:-}"
+
+  bbsProjectKey="${bbsProjectKey//\"/}"
+  bbsRepoSlug="${bbsRepoSlug//\"/}"
+  ghOrg="${ghOrg//\"/}"
+  ghRepo="${ghRepo//\"/}"
+  bbsProjectKey="${bbsProjectKey//[$'\r\n']/}"
+  bbsRepoSlug="${bbsRepoSlug//[$'\r\n']/}"
+  ghOrg="${ghOrg//[$'\r\n']/}"
+  ghRepo="${ghRepo//[$'\r\n']/}"
+
   if [[ -z "${bbsProjectKey//[[:space:]]/}" || -z "${bbsRepoSlug//[[:space:]]/}" ]]; then
     continue
   fi
+
+  if [[ -z "${ghOrg//[[:space:]]/}" || -z "${ghRepo//[[:space:]]/}" ]]; then
+    echo "[WARNING] Skipping row with missing GitHub org/repo values: ${bbsProjectKey}/${bbsRepoSlug}" | tee -a "$LOG_FILE"
+    continue
+  fi
+
   echo "============================================================" | tee -a "$LOG_FILE"
   header_line="ℹ️  [$(date -u +%Y-%m-%dT%H:%M:%SZ)] Validating: ${bbsProjectKey}/${bbsRepoSlug} -> ${ghOrg}/${ghRepo}"
   echo "$header_line" | tee -a "$LOG_FILE"
