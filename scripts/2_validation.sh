@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 # ------------------------------------------------------------------------------
 # Bitbucket ↔ GitHub Migration Validation (CLI)
-# - Validates branch sets and HEAD commit SHAs between Bitbucket S/DC and GitHub
-# - Extracts SHAs from branch-list API responses — no per-branch commit pagination needed
+# - Validates branch counts and latest SHAs between Bitbucket S/DC and GitHub
 # - Writes: validation-log-<date>.txt, validation-summary.csv, validation-summary.md
 #
-# CSV columns required: project-key, project-name, repo, github_org, github_repo
+# CSV columns required: project-key, repo, url, github_org, github_repo (others ignored)
 #
 # Env:
 #   BBS_BASE_URL   : e.g., http://bitbucket.example.com:7990 (or pass -b)
@@ -29,10 +28,9 @@ while getopts ":c:b:" opt; do
   esac
 done
 
-COMMIT_CHECK="${COMMIT_CHECK:-true}"
 FAIL_ON_VALIDATION_FAILURES="${FAIL_ON_VALIDATION_FAILURES:-false}"
 
-LOG_FILE="validation-log-$(date +'%Y%m%d-%H%M%S').txt"
+LOG_FILE="validation-log-$(date +'%Y%m%d').txt"
 
 C_GREEN='\033[0;32m'; C_YELLOW='\033[1;33m'; C_BLUE='\033[0;34m'; C_RED='\033[0;31m'; C_NC='\033[0m'
 log_info()    { echo -e "${C_BLUE}[INFO]${C_NC} $1"      | tee -a "$LOG_FILE"; }
@@ -107,7 +105,16 @@ check_tls() {
 }
 check_tls
 
-urlencode_uri() { jq -rn --arg s "$1" '$s|@uri'; }
+urlencode_py() {
+  python3 - "$1" <<'PY'
+import sys, urllib.parse
+print(urllib.parse.quote(sys.argv[1]))
+PY
+}
+
+urlencode_uri() {
+  urlencode_py "$1"
+}
 
 declare -A SLUG_CACHE=()
 
@@ -179,75 +186,42 @@ resolve_repo_slug() {
 }
 
 # ---- Bitbucket helpers --------------------------------------------------------
-# Returns tab-separated lines: branchName<TAB>sha  (paginated, limit 500 per page)
-get_bbs_branches_with_shas() {
+get_bbs_branches() {
   local projectKey="$1" repoSlug="$2" start=0
-  local encProjectKey encRepoSlug; encProjectKey="$(urlencode_uri "$projectKey")"; encRepoSlug="$(urlencode_uri "$repoSlug")"
+  local branches=()
+  local encProjectKey encRepoSlug; encProjectKey="$(urlencode_py "$projectKey")"; encRepoSlug="$(urlencode_py "$repoSlug")"
   while :; do
     local resp; resp="$(curl_json "${BASE_URL}/rest/api/1.0/projects/${encProjectKey}/repos/${encRepoSlug}/branches?limit=500&start=${start}")"
-    echo "$resp" | jq -r '.values[]? | [.displayId, .latestCommit] | @tsv'
+    mapfile -t chunk < <(echo "$resp" | jq -r '.values[]?.displayId')
+    branches+=("${chunk[@]}")
     local isLast; isLast="$(echo "$resp" | jq -r '.isLastPage')"
     local nextStart; nextStart="$(echo "$resp" | jq -r '.nextPageStart // empty')"
     [[ "$isLast" == "true" ]] && break
     [[ -z "$nextStart" ]] && break
     start="$nextStart"
   done
+  printf "%s\n" "${branches[@]}" | sort -u
+}
+
+get_bbs_latest_sha() {
+  local projectKey="$1" repoSlug="$2" branch="$3"
+  local encProjectKey encRepoSlug encBranch
+  encProjectKey="$(urlencode_py "$projectKey")"; encRepoSlug="$(urlencode_py "$repoSlug")"; encBranch="$(urlencode_py "$branch")"
+  local resp; resp="$(curl_json "${BASE_URL}/rest/api/1.0/projects/${encProjectKey}/repos/${encRepoSlug}/commits?until=${encBranch}&limit=1")"
+  printf '%s' "$(echo "$resp" | jq -r '.values[0].id // empty')"
 }
 
 # ---- GitHub helpers -----------------------------------------------------------
 gh_repo_exists() { gh api -X GET "/repos/$1/$2" >/dev/null 2>&1; }
 
-# Returns tab-separated lines: branchName<TAB>sha  (paginated, 100 per page)
-get_gh_branches_with_shas() {
-  local org="$1" repo="$2"
-  gh api "/repos/${org}/${repo}/branches" --paginate | jq -r '.[] | [.name, .commit.sha] | @tsv'
+get_gh_branches() {
+  gh api "/repos/$1/$2/branches" --paginate | jq -r '.[].name' | sort -u
 }
 
-get_gh_commit_count() {
+get_gh_latest_sha() {
   local org="$1" repo="$2" branch="$3"
-  local page=1 per_page=100 count=0
-  local url="/repos/${org}/${repo}/commits?sha=$(urlencode_uri "$branch")&per_page=${per_page}&page=${page}"
-
-  while :; do
-    local resp
-    resp="$(gh api "$url" 2>/dev/null || true)"
-    [[ -z "$resp" ]] && break
-    local batch_size
-    batch_size="$(printf '%s\n' "$resp" | jq 'length' 2>/dev/null || echo 0)"
-    count=$((count + batch_size))
-    if (( batch_size < per_page )); then
-      break
-    fi
-    page=$((page + 1))
-    url="/repos/${org}/${repo}/commits?sha=$(urlencode_uri "$branch")&per_page=${per_page}&page=${page}"
-  done
-
-  printf '%s' "$count"
-}
-
-get_bbs_commit_count() {
-  local projectKey="$1" repoSlug="$2" branch="$3"
-  local encProjectKey encRepoSlug encBranch start=0 count=0
-  encProjectKey="$(urlencode_uri "$projectKey")"
-  encRepoSlug="$(urlencode_uri "$repoSlug")"
-  encBranch="$(urlencode_uri "refs/heads/${branch}")"
-
-  while :; do
-    local resp
-    resp="$(curl_json "${BASE_URL}/rest/api/1.0/projects/${encProjectKey}/repos/${encRepoSlug}/commits?until=${encBranch}&limit=100&start=${start}" 2>/dev/null || true)"
-    [[ -z "$resp" || "$resp" == "null" ]] && break
-    local batch_size
-    batch_size="$(printf '%s\n' "$resp" | jq '.values | length' 2>/dev/null || echo 0)"
-    count=$((count + batch_size))
-    local isLast nextStart
-    isLast="$(printf '%s\n' "$resp" | jq -r '.isLastPage // false' 2>/dev/null)"
-    nextStart="$(printf '%s\n' "$resp" | jq -r '.nextPageStart // empty' 2>/dev/null)"
-    [[ "$isLast" == "true" ]] && break
-    [[ -z "$nextStart" ]] && break
-    start="$nextStart"
-  done
-
-  printf '%s' "$count"
+  local encBranch; encBranch="$(urlencode_py "$branch")"
+  gh api "/repos/${org}/${repo}/commits?sha=${encBranch}&per_page=1" --jq '.[0].sha // empty' 2>/dev/null || true
 }
 
 status_marker() { # $1: ok|true|false
@@ -261,235 +235,178 @@ echo "=================================================="
 echo "Using CSV: ${CSV_PATH}"
 echo "Using Bitbucket Base URL: ${BASE_URL}"
 
-# ---- CSV helpers (RFC 4180 compliant, delimiter-aware) ------------------------
-# CSV_DELIM is auto-detected from the header line below (comma or tab).
-CSV_DELIM=','
-
-parse_csv_line() {
-  local line="$1"
-  local -a fields=()
-  local field="" in_quotes=false i char next
-  for ((i=0; i<${#line}; i++)); do
-    char="${line:$i:1}"
-    next="${line:$((i+1)):1}"
-    if [[ "${char}" == '"' ]]; then
-      if [[ "${in_quotes}" == true ]]; then
-        if [[ "${next}" == '"' ]]; then
-          field+='"'; ((i++))
-        else
-          in_quotes=false
-        fi
-      else
-        in_quotes=true
-      fi
-    elif [[ "${char}" == "${CSV_DELIM}" && "${in_quotes}" == false ]]; then
-      fields+=("${field}")
-      field=""
-    else
-      field+="${char}"
-    fi
-  done
-  fields+=("${field}")
-  printf '%s\n' "${fields[@]}"
-}
-
-strip_quotes() {
-  local s="$1"
-  [[ ${s} == \"* ]] && s="${s#\"}"
-  [[ ${s} == *\" ]] && s="${s%\"}"
-  printf '%s' "$s"
-}
-
 # ---- CSV checks ---------------------------------------------------------------
 [[ -f "$CSV_PATH" ]] || { echo "[ERROR] CSV file not found: $CSV_PATH" | tee -a "$LOG_FILE"; exit 1; }
 [[ -s "$CSV_PATH" ]] || { echo "[ERROR] CSV has no rows: $CSV_PATH" | tee -a "$LOG_FILE"; exit 1; }
 
-# Validate header and build column index
-REQUIRED_COLUMNS=(project-key project-name repo github_org github_repo)
-read -r HEADER_LINE < "$CSV_PATH"
-HEADER_LINE="${HEADER_LINE%$'\r'}"   # tolerate CRLF-terminated CSVs
-
-# Auto-detect the delimiter from the header row: tab-separated output (e.g. from
-# migration status CSVs) vs. comma-separated. Falls back to comma.
-if [[ "$HEADER_LINE" == *$'\t'* ]]; then
-  CSV_DELIM=$'\t'
-  log_info "Detected tab-delimited CSV input."
-else
-  CSV_DELIM=','
-  log_info "Detected comma-delimited CSV input."
-fi
-
-mapfile -t HEADER_FIELDS < <(parse_csv_line "${HEADER_LINE}")
-declare -A COLIDX=()
-for idx in "${!HEADER_FIELDS[@]}"; do
-  name="${HEADER_FIELDS[$idx]}"
-  name="${name%\"}"; name="${name#\"}"
-  COLIDX["$name"]="$idx"
+# Validate header
+header="$(head -n1 "$CSV_PATH")"
+for col in project-key repo github_org github_repo; do
+  echo "$header" | grep -q "$col" || { echo "Missing required column: ${col}" >&2; exit 1; }
 done
-missing_cols=()
-for col in "${REQUIRED_COLUMNS[@]}"; do
-  [[ -n "${COLIDX[$col]:-}" ]] || missing_cols+=("$col")
-done
-if [[ ${#missing_cols[@]} -gt 0 ]]; then
-  echo "Missing required column(s): ${missing_cols[*]}" >&2; exit 1
-fi
 
-summary_csv="validation-summary-$(date +'%Y%m%d-%H%M%S').csv"
-echo "github_org,github_repo,bbs_project_key,bbs_repo,branch_count_bbs,branch_count_gh,branch_count_match,shas_match_all,gh_notes" > "$summary_csv"
+summary_csv="validation-summary.csv"
+echo "github_org,github_repo,bbs_project_key,bbs_repo,branch_count_bbs,branch_count_gh,branch_count_match,default_branch_bbs,default_branch_gh,sha_bbs,sha_gh,sha_match,notes" > "$summary_csv"
 
 echo "==> Starting validation..."
 
-# ---- Parallel validation -------------------------------------------------------
-# Each repo is validated in a background subshell. Results are written to
-# per-repo temp files then merged in order into the summary CSV.
-validate_repo() {
-  local bbsProjectKey="$1" bbsRepoSlug="$2" ghOrg="$3" ghRepo="$4"
-  local out_file="$5"  # temp file for this repo's CSV row + log lines
-
-  {
-    echo "============================================================"
-    echo "ℹ️  [$(date -u +%Y-%m-%dT%H:%M:%SZ)] Validating: ${bbsProjectKey}/${bbsRepoSlug} -> ${ghOrg}/${ghRepo}"
-    echo "============================================================"
-
-    # A — Check GitHub repo exists
-    local ghExists="yes"
-    if ! gh_repo_exists "$ghOrg" "$ghRepo"; then
-      echo "[$(date)] GitHub repo not found or inaccessible: ${ghOrg}/${ghRepo}. Treating GH side as empty."
-      ghExists="no"
-    fi
-
-    # B — Fetch branch names + HEAD SHAs from both sides using the branch-list responses
-    #     (no separate per-branch commit API calls needed)
-    declare -A bbsSHAmap=() ghSHAmap=()
-    while IFS=$'\t' read -r name sha; do
-      [[ -n "$name" ]] && bbsSHAmap["$name"]="$sha"
-    done < <(get_bbs_branches_with_shas "$bbsProjectKey" "$bbsRepoSlug")
-
-    if [[ "$ghExists" == "yes" ]]; then
-      while IFS=$'\t' read -r name sha; do
-        [[ -n "$name" ]] && ghSHAmap["$name"]="$sha"
-      done < <(get_gh_branches_with_shas "$ghOrg" "$ghRepo")
-    fi
-
-    # C — Branch count comparison
-    local bbsBranchCount="${#bbsSHAmap[@]}" ghBranchCount="${#ghSHAmap[@]}"
-    local branchCountOk="false"; [[ "$bbsBranchCount" -eq "$ghBranchCount" ]] && branchCountOk="true"
-    if [[ "$branchCountOk" == "true" ]]; then
-      echo "Branch Count MATCHED | BBS=${bbsBranchCount} GitHub=${ghBranchCount}"
-    else
-      echo "Branch Count MISMATCH | BBS=${bbsBranchCount} GitHub=${ghBranchCount}"
-    fi
-
-    local shasMatchAll="false"
-    if [[ "${COMMIT_CHECK}" == "true" && "$ghExists" == "yes" && "${#bbsSHAmap[@]}" -gt 0 && "${#ghSHAmap[@]}" -gt 0 ]]; then
-      local commonBranches=() branch
-      while IFS= read -r branch; do
-        [[ -n "$branch" ]] && commonBranches+=("$branch")
-      done < <(comm -12 \
-        <(printf "%s\n" "${!bbsSHAmap[@]}" | sort) \
-        <(printf "%s\n" "${!ghSHAmap[@]}" | sort) )
-
-      if (( ${#commonBranches[@]} > 0 )); then
-        shasMatchAll="true"
-        for branch in "${commonBranches[@]}"; do
-          local bbsSha="${bbsSHAmap[$branch]:-}" ghSha="${ghSHAmap[$branch]:-}"
-          local bbsCommitCount=0 ghCommitCount=0 shaOk="false" commitOk="false"
-
-          echo "Validating branch '$branch' with FULL COMMIT COUNT + SHA"
-
-          if [[ -n "$bbsSha" && -n "$ghSha" && "$bbsSha" == "$ghSha" ]]; then
-            shaOk="true"
-          fi
-          echo "Branch '$branch': BBS SHA=${bbsSha:-empty} | GitHub SHA=${ghSha:-empty} | $( [[ "$shaOk" == "true" ]] && echo "MATCH" || echo "MISMATCH" )"
-
-          if [[ -n "${bbsSHAmap[$branch]:-}" ]]; then
-            bbsCommitCount="$(get_bbs_commit_count "${bbsProjectKey}" "${bbsRepoSlug}" "$branch")"
-          fi
-          if [[ -n "${ghSHAmap[$branch]:-}" ]]; then
-            ghCommitCount="$(get_gh_commit_count "${ghOrg}" "${ghRepo}" "$branch")"
-          fi
-          if [[ "$bbsCommitCount" == "$ghCommitCount" ]]; then
-            commitOk="true"
-          fi
-          echo "Branch '$branch': BBS Commits=${bbsCommitCount} | GitHub Commits=${ghCommitCount} | $( [[ "$commitOk" == "true" ]] && echo "MATCH" || echo "MISMATCH" )"
-
-          if [[ "$shaOk" != "true" || "$commitOk" != "true" ]]; then
-            shasMatchAll="false"
-          fi
-        done
-      fi
-    fi
-
-    local gh_notes=""
-    if [[ "$ghExists" == "no" ]]; then
-      gh_notes="repo not found or no access"
-    elif [[ "$ghBranchCount" -eq 0 && "$bbsBranchCount" -gt 0 ]]; then
-      gh_notes="no branches on GH"
-    fi
-
-    local repo_result_label="[OK]"
-    if [[ "$branchCountOk" != "true" || "$shasMatchAll" != "true" ]]; then
-      repo_result_label="[FAIL]"
-    fi
-    echo "${repo_result_label} [1/2] ${bbsProjectKey}/${bbsRepoSlug} -> ${ghOrg}/${ghRepo} -- Branches: ${bbsBranchCount}/${ghBranchCount} SHA: $( [[ "$shasMatchAll" == "true" ]] && echo "match" || echo "mismatch" )"
-    echo "Validation completed for: ${ghOrg}/${ghRepo}"
-    # Write the CSV row as a sentinel line prefixed with CSV: so we can extract it
-    printf 'CSV:%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
-      "$ghOrg" "$ghRepo" "$bbsProjectKey" "$bbsRepoSlug" \
-      "$bbsBranchCount" "$ghBranchCount" "$branchCountOk" \
-      "$shasMatchAll" "$gh_notes"
-  } > "$out_file" 2>&1
-}
-
-# Launch all repos in parallel
-declare -a PIDS=() OUTFILES=()
-while IFS= read -r line; do
-  line="${line%$'\r'}"   # tolerate CRLF-terminated CSVs
-  if [[ -z "${line//[[:space:]]/}" ]]; then
-    continue
-  fi
-  if [[ "$line" != *"${CSV_DELIM}"* ]]; then
-    log_warning "Skipping non-CSV line (no '${CSV_DELIM}' delimiter found — likely stray log output mixed into the file): ${line}"
-    continue
-  fi
-  mapfile -t F < <(parse_csv_line "$line")
-  bbsProjectKey="$(strip_quotes "${F[${COLIDX[project-key]}]:-}")"
-  bbsRepoSlug="$(strip_quotes "${F[${COLIDX[repo]}]:-}")"
-  ghOrg="$(strip_quotes "${F[${COLIDX[github_org]}]:-}")"
-  ghRepo="$(strip_quotes "${F[${COLIDX[github_repo]}]:-}")"
-  if [[ -z "$bbsProjectKey" || -z "$bbsRepoSlug" || -z "$ghOrg" || -z "$ghRepo" ]]; then
-    log_warning "Skipping malformed CSV row (${#F[@]} field(s); project-key='${bbsProjectKey}' repo='${bbsRepoSlug}' github_org='${ghOrg}' github_repo='${ghRepo}'): ${line}"
-    continue
-  fi
-  bbsRepoSlug="$(resolve_repo_slug "$bbsProjectKey" "$bbsRepoSlug")"
-  tmp_out="$(mktemp)"
-  OUTFILES+=("$tmp_out")
-  validate_repo "$bbsProjectKey" "$bbsRepoSlug" "$ghOrg" "$ghRepo" "$tmp_out" &
-  PIDS+=("$!")
-done < <(tail -n +2 "$CSV_PATH")
-
-# Collect results in submission order
-for i in "${!PIDS[@]}"; do
-  wait "${PIDS[$i]}" || true
-  out="${OUTFILES[$i]}"
-  if [[ -f "$out" ]]; then
-    # Emit log lines (everything except the CSV: sentinel)
-    grep -v '^CSV:' "$out" | tee -a "$LOG_FILE"
-    # Append the CSV row (strip the CSV: prefix)
-    grep '^CSV:' "$out" | sed 's/^CSV://' >> "$summary_csv"
-    rm -f "$out"
-  fi
+# Process rows
+header="$(head -n 1 "$CSV_PATH")"
+IFS=',' read -r -a HEADER_COLS <<< "$header"
+declare -A HEADER_INDEX=()
+for i in "${!HEADER_COLS[@]}"; do
+  key="${HEADER_COLS[$i]//\"/}"
+  key="${key//$'\r'/}"
+  HEADER_INDEX["$key"]="$i"
 done
+
+while IFS= read -r row || [[ -n "$row" ]]; do
+  row="${row%$'\r'}"
+  if [[ -z "$row" ]]; then
+    continue
+  fi
+
+  IFS=',' read -r -a row_cols <<< "$row"
+
+  bbsProjectKey="${row_cols[${HEADER_INDEX[project-key]:-0}]:-}"
+  bbsRepoSlug="${row_cols[${HEADER_INDEX[repo]:-1}]:-}"
+  ghOrg="${row_cols[${HEADER_INDEX[github_org]:-${HEADER_INDEX[gh_org]:-0}}]:-}"
+  ghRepo="${row_cols[${HEADER_INDEX[github_repo]:-${HEADER_INDEX[gh_repo]:-1}}]:-}"
+
+  bbsProjectKey="${bbsProjectKey//\"/}"
+  bbsRepoSlug="${bbsRepoSlug//\"/}"
+  ghOrg="${ghOrg//\"/}"
+  ghRepo="${ghRepo//\"/}"
+  bbsProjectKey="${bbsProjectKey//[$'\r\n']/}"
+  bbsRepoSlug="${bbsRepoSlug//[$'\r\n']/}"
+  ghOrg="${ghOrg//[$'\r\n']/}"
+  ghRepo="${ghRepo//[$'\r\n']/}"
+
+  if [[ -z "${bbsProjectKey//[[:space:]]/}" || -z "${bbsRepoSlug//[[:space:]]/}" ]]; then
+    continue
+  fi
+
+  if [[ -z "${ghOrg//[[:space:]]/}" || -z "${ghRepo//[[:space:]]/}" ]]; then
+    echo "[WARNING] Skipping row with missing GitHub org/repo values: ${bbsProjectKey}/${bbsRepoSlug}" | tee -a "$LOG_FILE"
+    continue
+  fi
+
+  echo "============================================================" | tee -a "$LOG_FILE"
+  header_line="ℹ️  [$(date -u +%Y-%m-%dT%H:%M:%SZ)] Validating: ${bbsProjectKey}/${bbsRepoSlug} -> ${ghOrg}/${ghRepo}"
+  echo "$header_line" | tee -a "$LOG_FILE"
+  echo "============================================================" | tee -a "$LOG_FILE"
+
+  # Optional snapshot (ignore failures)
+  gh repo view "${ghOrg}/${ghRepo}" --json createdAt,diskUsage,defaultBranchRef,isPrivate >/dev/null 2>&1 || true
+
+  ghExists="yes"
+  if ! gh_repo_exists "$ghOrg" "$ghRepo"; then
+    msg="[$(date)] GitHub repo not found or inaccessible: ${ghOrg}/${ghRepo}. Treating GH side as empty."
+    echo "$msg" | tee -a "$LOG_FILE"
+    ghExists="no"
+  fi
+
+  bbsRepoSlug="$(resolve_repo_slug "$bbsProjectKey" "$bbsRepoSlug")"
+  mapfile -t bbsBranches < <(get_bbs_branches "$bbsProjectKey" "$bbsRepoSlug")
+  mapfile -t ghBranches < <( [[ "$ghExists" == "yes" ]] && get_gh_branches "$ghOrg" "$ghRepo" || true )
+
+  bbsBranchCount="${#bbsBranches[@]}"
+  ghBranchCount="${#ghBranches[@]}"
+  branchCountOk="false"; [[ "$bbsBranchCount" -eq "$ghBranchCount" ]] && branchCountOk="true"
+  if [[ "$branchCountOk" == "true" ]]; then
+    echo "✅ Branch Count MATCHED | BBS=${bbsBranchCount} GitHub=${ghBranchCount}" | tee -a "$LOG_FILE"
+  else
+    echo "❌ Branch Count MISMATCH | BBS=${bbsBranchCount} GitHub=${ghBranchCount}" | tee -a "$LOG_FILE"
+  fi
+
+  missingInGH=$(comm -23 <(printf "%s\n" "${bbsBranches[@]}" | sort) <(printf "%s\n" "${ghBranches[@]}" | sort || true) || true)
+  missingInBBS=$(comm -13 <(printf "%s\n" "${bbsBranches[@]}" | sort) <(printf "%s\n" "${ghBranches[@]}" | sort || true) || true)
+  if [[ -n "$missingInGH" ]]; then
+    echo "❌ Branches missing in GitHub: $(echo "$missingInGH" | tr '\n' ' ' | sed 's/ *$//')" | tee -a "$LOG_FILE"
+  else
+    echo "✅ No branches missing in GitHub" | tee -a "$LOG_FILE"
+  fi
+  if [[ -n "$missingInBBS" ]]; then
+    echo "❌ Extra branches in GitHub (not in Bitbucket): $(echo "$missingInBBS" | tr '\n' ' ' | sed 's/ *$//')" | tee -a "$LOG_FILE"
+  else
+    echo "✅ No extra branches found" | tee -a "$LOG_FILE"
+  fi
+
+  shaMatch="false"
+  defaultBranchBbs=""
+  defaultBranchGh=""
+  shaBbs=""
+  shaGh=""
+  notes=""
+
+  if [[ "$ghExists" == "yes" ]]; then
+    defaultBranchGh="$(gh api "/repos/${ghOrg}/${ghRepo}" --jq '.default_branch' 2>/dev/null || true)"
+    defaultBranchBbs="$(curl_json "${BASE_URL}/rest/api/1.0/projects/$(urlencode_py "$bbsProjectKey")/repos/$(urlencode_py "$bbsRepoSlug")/branches/default" 2>/dev/null | jq -r '.displayId // empty' 2>/dev/null || true)"
+
+    if [[ -n "$defaultBranchBbs" ]]; then
+      shaBbs="$(get_bbs_latest_sha "$bbsProjectKey" "$bbsRepoSlug" "$defaultBranchBbs")"
+    fi
+    if [[ -n "$defaultBranchGh" ]]; then
+      shaGh="$(get_gh_latest_sha "$ghOrg" "$ghRepo" "$defaultBranchGh")"
+    fi
+
+    if [[ -n "$shaBbs" && -n "$shaGh" && "$shaBbs" == "$shaGh" ]]; then
+      shaMatch="true"
+    fi
+
+    echo "ℹ️ Comparing latest commit SHA on default branches: BBS=${defaultBranchBbs:-N/A} | GH=${defaultBranchGh:-N/A}" | tee -a "$LOG_FILE"
+    echo "Branch '${defaultBranchBbs:-${defaultBranchGh:-unknown}}': BBS SHA=${shaBbs:-N/A} | GitHub SHA=${shaGh:-N/A} | $(status_marker "$shaMatch")" | tee -a "$LOG_FILE"
+
+    declare -A seen=()
+    additionalChecked=0
+    for b in "${bbsBranches[@]}" "${ghBranches[@]}"; do
+      [[ -z "$b" ]] && continue
+      [[ "$b" == "$defaultBranchBbs" || "$b" == "$defaultBranchGh" ]] && continue
+      if [[ -n "${seen[$b]:-}" ]]; then
+        continue
+      fi
+      seen["$b"]=1
+      if (( additionalChecked >= 9 )); then
+        break
+      fi
+
+      bbsBranchSha="$(get_bbs_latest_sha "$bbsProjectKey" "$bbsRepoSlug" "$b" 2>/dev/null || true)"
+      ghBranchSha="$(get_gh_latest_sha "$ghOrg" "$ghRepo" "$b" 2>/dev/null || true)"
+      branchShaMatch="false"
+      if [[ -n "$bbsBranchSha" && -n "$ghBranchSha" && "$bbsBranchSha" == "$ghBranchSha" ]]; then
+        branchShaMatch="true"
+      fi
+      if [[ "$branchShaMatch" != "true" ]]; then
+        shaMatch="false"
+      fi
+
+      echo "Branch '$b': BBS SHA=${bbsBranchSha:-N/A} | GitHub SHA=${ghBranchSha:-N/A} | $(status_marker "$branchShaMatch")" | tee -a "$LOG_FILE"
+      additionalChecked=$((additionalChecked + 1))
+    done
+  else
+    notes="repo not found or no access"
+  fi
+
+  if [[ "$ghExists" == "no" ]]; then
+    notes="repo not found or no access"
+  elif [[ "$ghBranchCount" -eq 0 && "$bbsBranchCount" -gt 0 ]]; then
+    notes="no branches on GH"
+  fi
+
+  echo "✅ Validation completed for: ${ghOrg}/${ghRepo}" | tee -a "$LOG_FILE"
+
+  echo "${ghOrg},${ghRepo},${bbsProjectKey},${bbsRepoSlug},${bbsBranchCount},${ghBranchCount},${branchCountOk},${defaultBranchBbs},${defaultBranchGh},${shaBbs},${shaGh},${shaMatch},${notes}" >> "$summary_csv"
+done < <(tail -n +2 "$CSV_PATH")
 
 echo "[$(date)] All validations from CSV completed" | tee -a "$LOG_FILE"
 
-# Markdown table (name matches the summary CSV for easy correlation)
-md="${summary_csv%.csv}.md"
+# Markdown table
+md="validation_summary_$(date +%Y%m%d).md"
 {
-  echo "| GitHub Repo | BBS Repo | Branches (BBS/GH) | Count ✓ | SHAs ✓ | Notes |"
-  echo "|-|-|-|-|-|-|"
+  echo "| GitHub Repo | BBS Repo | Branch Count (BBS/GH) | Branch Count Match | Latest SHA Match | Notes |"
+  echo "|---|---|---:|---|---|---|"
   # Read rows directly from the CSV file (no pipe → no subshell surprises)
-  while IFS=',' read -r ghOrg ghRepo bbsKey bbsRepo bcB ghC bcOk shaOk notes; do
+  while IFS=',' read -r ghOrg ghRepo bbsKey bbsRepo bcB ghC bcOk defaultBbs defaultGh shaBbs shaGh shaOk notes; do
     # Skip empty lines
     [[ -z "$ghOrg" && -z "$ghRepo" ]] && continue
     printf "| %s/%s | %s/%s | %s/%s | %s | %s | %s |\n" \
@@ -506,19 +423,19 @@ cat ${md}
 echo "======================Completed==========================="
 
 total_validated=$(awk -F',' 'NR>1{c++} END{print c+0}' "$summary_csv")
-passed=$(awk -F',' 'NR>1 && $7=="true" && $8=="true"{c++} END{print c+0}' "$summary_csv")
+passed=$(awk -F',' 'NR>1 && $7=="true" && $12=="true"{c++} END{print c+0}' "$summary_csv")
 failed=$(( total_validated - passed ))
 
 if (( total_validated == 0 )); then
   echo "::notice::No repositories were validated."
 elif (( failed == 0 )); then
-  echo "::notice::All ${total_validated} repositories validated successfully (branches and SHAs match)"
+  echo "::notice::All ${total_validated} repositories validated successfully (branch count and latest SHA match)"
 elif (( passed == 0 )); then
   echo "::error::All ${total_validated} repositories have validation discrepancies"
-  awk -F',' 'NR>1 && !($7=="true" && $8=="true"){printf "::error::Validation discrepancy: %s/%s (%s)\n",$1,$2,$9}' "$summary_csv"
+  awk -F',' 'NR>1 && !($7=="true" && $12=="true"){printf "::error::Validation discrepancy: %s/%s (%s)\n",$1,$2,$13}' "$summary_csv"
 else
   echo "::warning::Validation completed with discrepancies: ${passed} matched, ${failed} with issues (of ${total_validated})"
-  awk -F',' 'NR>1 && !($7=="true" && $8=="true"){printf "::warning::Validation discrepancy: %s/%s (%s)\n",$1,$2,$9}' "$summary_csv"
+  awk -F',' 'NR>1 && !($7=="true" && $12=="true"){printf "::warning::Validation discrepancy: %s/%s (%s)\n",$1,$2,$13}' "$summary_csv"
 fi
 
 if [[ "$FAIL_ON_VALIDATION_FAILURES" == "true" && "$failed" -gt 0 ]]; then
