@@ -403,13 +403,13 @@ echo "[$(date)] All validations from CSV completed" | tee -a "$LOG_FILE"
 # Markdown table
 md="validation_summary_$(date +%Y%m%d).md"
 {
-  echo "| GitHub Repo | BBS Repo | Branch Count (BBS/GH) | Branch Count Match | All Commit Counts Match | All Latest SHAs Match | Notes |"
-  echo "|---|---|---:|---|---|---|---|"
+  echo "| GitHub Repo | BBS Repo | Branch Count (BBS/GH) | Branch Count Match | Latest SHA Match | Notes |"
+  echo "|---|---|---:|---|---|---|"
   # Read rows directly from the CSV file (no pipe → no subshell surprises)
   while IFS=',' read -r ghOrg ghRepo bbsKey bbsRepo bcB ghC bcOk defaultBbs defaultGh shaBbs shaGh shaOk notes; do
     # Skip empty lines
     [[ -z "$ghOrg" && -z "$ghRepo" ]] && continue
-    printf "| %s/%s | %s/%s | %s/%s | %s | %s | %s | %s |\n" \
+    printf "| %s/%s | %s/%s | %s/%s | %s | %s | %s |\n" \
       "$ghOrg" "$ghRepo" \
       "$bbsKey" "$bbsRepo" \
       "$bcB" "$ghC" \
