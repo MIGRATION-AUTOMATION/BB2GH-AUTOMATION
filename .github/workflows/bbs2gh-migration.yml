@@ -27,7 +27,7 @@ on:
       runner_label:
         description: "Runner label to run on (e.g. ubuntu-latest, or your self-hosted runner label)."
         required: false
-        default: self-hosted
+        default: ubuntu-latest
         type: string
       run_pre_validation:
         description: "Run Stage 1: pre-migration checks (open PRs)"
