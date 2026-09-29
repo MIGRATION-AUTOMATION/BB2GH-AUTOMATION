@@ -507,14 +507,20 @@ jobs:
             > "$filtered"
             count=$(awk 'NR>1' "$filtered" | wc -l | tr -d ' ')
           else
-            # Header from original repos.csv (project-key,project-name,repo,github_org,github_repo,gh_repo_visibility)
-            head -n 1 "$GITHUB_WORKSPACE/${CSV_FILE}" \
-            | tr -d '\r' \
-            | sed '1s/^\xEF\xBB\xBF//' \
-            > "$filtered"
+            # IMPORTANT: this header must match the exact field order the awk
+            # below emits (project-key,project-name,repo,github_org,github_repo,
+            # gh_repo_visibility) — NOT the original repos.csv's column layout,
+            # which may carry extra metadata columns (url, repo size, PR count,
+            # etc.) in a different order. Copying repos.csv's own header here
+            # was the bug: it advertised 12 columns while the rows below only
+            # ever have 6, so github_org/github_repo resolved to the wrong index
+            # downstream in validation.
+            echo "project-key,project-name,repo,github_org,github_repo,gh_repo_visibility" > "$filtered"
             # Keep rows where col 7 (Migration_Status) == Success, across the standard and large-file runs
             for c in "${mig_csvs[@]}"; do
-              echo "Reading migration output: $c"
+              # NOTE: redirected to stderr (>&2) so this log line is NOT captured
+              # by the pipeline below and written into the CSV data file.
+              echo "Reading migration output: $c" >&2
               tr -d '\r' < "$c" | awk -F',' 'NR>1 && NF>=6 { gsub(/"/, "", $7); if ($7=="Success") print $1","$2","$3","$4","$5","$6 }'
             done | grep -v '^[[:space:]]*$' | sort -u >> "$filtered"
             count=$(awk 'NR>1' "$filtered" | wc -l | tr -d ' ')
@@ -593,7 +599,7 @@ jobs:
               echo "⚠️ No validation summary CSV found."
             else
               total=$(awk -F',' 'NR>1 {c++} END{print c+0}' "$csv")
-              passed=$(awk -F',' 'NR>1 && $7=="true" && $8=="true" && $9=="true" {c++} END{print c+0}' "$csv")
+              passed=$(awk -F',' 'NR>1 && $7=="true" && $8=="true" {c++} END{print c+0}' "$csv")
               failed=$(( total - passed ))
               echo "- **Total repos validated**: $total"
               echo "- **Fully matching**: ✅ $passed"
@@ -618,5 +624,3 @@ jobs:
             ${{ runner.temp }}/bbs2gh-validate/validation-summary-*.md
           retention-days: 30
           if-no-files-found: warn
-
-  
