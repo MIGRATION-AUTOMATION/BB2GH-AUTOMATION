@@ -30,7 +30,17 @@ done
 
 FAIL_ON_VALIDATION_FAILURES="${FAIL_ON_VALIDATION_FAILURES:-false}"
 
-LOG_FILE="validation-log-$(date +'%Y%m%d').txt"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null || printf '%s' "$SCRIPT_DIR")"
+OUTPUT_DIR="${GITHUB_WORKSPACE:-$REPO_ROOT}"
+mkdir -p "$OUTPUT_DIR"
+
+LOG_FILE="${OUTPUT_DIR}/validation-log-$(date +'%Y%m%d').txt"
+SUMMARY_CSV_PATH="${OUTPUT_DIR}/validation-summary.csv"
+SUMMARY_MD_PATH="${OUTPUT_DIR}/validation_summary_$(date +%Y%m%d).md"
+: > "$LOG_FILE"
+echo "github_org,github_repo,bbs_project_key,bbs_repo,branch_count_bbs,branch_count_gh,branch_count_match,default_branch_bbs,default_branch_gh,sha_bbs,sha_gh,sha_match,notes" > "$SUMMARY_CSV_PATH"
+: > "$SUMMARY_MD_PATH"
 
 C_GREEN='\033[0;32m'; C_YELLOW='\033[1;33m'; C_BLUE='\033[0;34m'; C_RED='\033[0;31m'; C_NC='\033[0m'
 log_info()    { echo -e "${C_BLUE}[INFO]${C_NC} $1"      | tee -a "$LOG_FILE"; }
@@ -245,7 +255,7 @@ for col in project-key repo github_org github_repo; do
   echo "$header" | grep -q "$col" || { echo "Missing required column: ${col}" >&2; exit 1; }
 done
 
-summary_csv="validation-summary.csv"
+summary_csv="$SUMMARY_CSV_PATH"
 echo "github_org,github_repo,bbs_project_key,bbs_repo,branch_count_bbs,branch_count_gh,branch_count_match,default_branch_bbs,default_branch_gh,sha_bbs,sha_gh,sha_match,notes" > "$summary_csv"
 
 echo "==> Starting validation..."
@@ -401,7 +411,7 @@ done < <(tail -n +2 "$CSV_PATH")
 echo "[$(date)] All validations from CSV completed" | tee -a "$LOG_FILE"
 
 # Markdown table
-md="validation_summary_$(date +%Y%m%d).md"
+md="$SUMMARY_MD_PATH"
 {
   echo "| GitHub Repo | BBS Repo | Branch Count (BBS/GH) | Branch Count Match | Latest SHA Match | Notes |"
   echo "|---|---|---:|---|---|---|"
@@ -419,7 +429,7 @@ md="validation_summary_$(date +%Y%m%d).md"
   done < <(tail -n +2 "$summary_csv")
 } > "$md"
 echo "=======================Summary==========================="
-cat ${md}
+cat "${md}"
 echo "======================Completed==========================="
 
 total_validated=$(awk -F',' 'NR>1{c++} END{print c+0}' "$summary_csv")
