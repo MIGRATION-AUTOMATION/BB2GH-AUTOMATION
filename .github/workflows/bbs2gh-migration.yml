@@ -589,8 +589,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          md=$(ls -1t "${{ runner.temp }}/bbs2gh-validate"/validation-summary-*.md 2>/dev/null | head -n 1 || true)
-          csv=$(ls -1t "${{ runner.temp }}/bbs2gh-validate"/validation-summary-*.csv 2>/dev/null | head -n 1 || true)
+          csv=$(ls -1t "$GITHUB_WORKSPACE"/validation-summary.csv 2>/dev/null | head -n 1 || true)
+          md=$(ls -1t "$GITHUB_WORKSPACE"/validation_summary_*.md 2>/dev/null | head -n 1 || true)
 
           {
             echo "**🔍 Validation Summary**"
@@ -599,7 +599,7 @@ jobs:
               echo "⚠️ No validation summary CSV found."
             else
               total=$(awk -F',' 'NR>1 {c++} END{print c+0}' "$csv")
-              passed=$(awk -F',' 'NR>1 && $7=="true" && $8=="true" {c++} END{print c+0}' "$csv")
+              passed=$(awk -F',' 'NR>1 && $7=="true" && $12=="true" {c++} END{print c+0}' "$csv")
               failed=$(( total - passed ))
               echo "- **Total repos validated**: $total"
               echo "- **Fully matching**: ✅ $passed"
@@ -619,8 +619,8 @@ jobs:
         with:
           name: validation-results-${{ github.run_id }}
           path: |
-            ${{ runner.temp }}/bbs2gh-validate/validation-log-*.txt
-            ${{ runner.temp }}/bbs2gh-validate/validation-summary-*.csv
-            ${{ runner.temp }}/bbs2gh-validate/validation-summary-*.md
+            ${{ github.workspace }}/validation-log-*.txt
+            ${{ github.workspace }}/validation-summary.csv
+            ${{ github.workspace }}/validation_summary_*.md
           retention-days: 30
           if-no-files-found: warn
