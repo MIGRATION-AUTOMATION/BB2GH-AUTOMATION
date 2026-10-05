@@ -103,10 +103,13 @@ validate_failed_repositories()
     while IFS= read -r line
     do
         mapfile -t f < <(parse_csv_line "$line")
-        github_org=$(strip_quotes "${f[3]}")
-        github_repo=$(strip_quotes "${f[4]}")
-        status=$(strip_quotes "${f[6]}")
-        migration_id=$(strip_quotes "${f[7]}")
+
+        github_org=$(strip_quotes "${f[3]:-}")
+        github_repo=$(strip_quotes "${f[4]:-}")
+        status=$(strip_quotes "${f[6]:-}")
+        migration_id=$(strip_quotes "${f[7]:-}")
+
+        [[ -z "${github_org}" || -z "${github_repo}" ]] && continue
         [[ "${status}" != "Failed" ]] && continue
         failed_count=$((failed_count+1))
         if [[ "${comments_header_added}" == false ]]; then
