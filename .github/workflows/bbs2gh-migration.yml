@@ -351,6 +351,41 @@ jobs:
             --max-concurrent "${{ inputs.max_concurrent }}" \
             --target-api-url "${TARGET_API_URL}"
 
+      - name: Validate failed repository migration status
+        if: ${{ success() }}
+        shell: bash
+        working-directory: ${{ runner.temp }}/bbs2gh-run
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+          GITHUB_TYPE: ${{ vars.GITHUB_TYPE }}
+          TARGET_API_URL: ${{ env.TARGET_API_URL }}
+          GITHUB_API_URL: ${{ env.TARGET_API_URL }}
+        run: |
+          set -euo pipefail
+          export GH_CONFIG_DIR="$RUNNER_TEMP/gh-dr"
+
+          if [[ -f "$GITHUB_WORKSPACE/3_failed_repo_api_validation.sh" ]]; then
+            cp "$GITHUB_WORKSPACE/3_failed_repo_api_validation.sh" "$PWD/3_failed_repo_api_validation.sh"
+            chmod +x "$PWD/3_failed_repo_api_validation.sh"
+            GITHUB_API_URL="${TARGET_API_URL:-https://api.github.com}" \
+            GITHUB_TYPE="${GITHUB_TYPE:-GitHub}" \
+            GH_PAT="${GH_PAT}" \
+            ./3_failed_repo_api_validation.sh
+          else
+            echo "::warning::3_failed_repo_api_validation.sh not found in the repo root; skipping failed-repo validation."
+          fi
+
+      - name: Upload failed repo validation artifacts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: failed-repo-validation-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/bbs2gh-run/repos_with_status.csv
+            ${{ runner.temp }}/bbs2gh-run/failed_repo_api_validation_*.log
+          retention-days: 30
+          if-no-files-found: warn
+
       - name: Upload migration logs
         if: always()
         uses: actions/upload-artifact@v6
