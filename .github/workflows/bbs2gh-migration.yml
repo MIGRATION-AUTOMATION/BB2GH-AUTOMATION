@@ -6,18 +6,28 @@ on:
       environment:
         description: "GitHub Environment holding secrets & variables"
         required: true
-        default: 'bbs-migration'
+        default: "bbs-migration"
         type: string
 
       max_concurrent:
         description: "Maximum concurrent migrations (1-10)"
         required: false
-        default: '10'
+        default: "10"
         type: choice
-        options: ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10']
+        options:
+          - "1"
+          - "2"
+          - "3"
+          - "4"
+          - "5"
+          - "6"
+          - "7"
+          - "8"
+          - "9"
+          - "10"
 
       verbose:
-        description: Enable verbose logging
+        description: "Enable verbose logging"
         required: false
         default: false
         type: boolean
@@ -29,31 +39,37 @@ on:
         type: string
 
       runner_label:
-        description: "Runner label to run on (e.g. ubuntu-latest, or your self-hosted runner label)."
+        description: "Runner label (e.g. ubuntu-latest or self-hosted runner label)"
         required: false
-        default: ubuntu-latest
+        default: "ubuntu-latest"
         type: string
 
       run_pre_validation:
-        description: "Run Stage 1: pre-migration checks (open PRs)"
+        description: "Run Stage 1: pre-migration checks"
         required: true
-        default: 'true'
+        default: "true"
         type: choice
-        options: ['true', 'false']
+        options:
+          - "true"
+          - "false"
 
       run_migration:
         description: "Run Stage 2: migration"
         required: true
-        default: 'true'
+        default: "true"
         type: choice
-        options: ['true', 'false']
+        options:
+          - "true"
+          - "false"
 
       run_post_validation:
         description: "Run Stage 3: post-migration validation"
         required: true
-        default: 'true'
+        default: "true"
         type: choice
-        options: ['true', 'false']
+        options:
+          - "true"
+          - "false"
 
 permissions:
   contents: read
@@ -65,7 +81,7 @@ env:
 jobs:
 
   # ============================================================
-  # STAGE 1 - PRE-MIGRATION CHECKS
+  # STAGE 1 - PRECHECKS
   # ============================================================
   prechecks:
     name: Pre-check
@@ -80,18 +96,28 @@ jobs:
 
     outputs:
       open_pr_repos: ${{ steps.precheck-meta.outputs.open_pr_repos }}
+      precheck_csv: ${{ steps.precheck-meta.outputs.precheck_csv }}
 
     steps:
 
-      # ----------------------------------------------------------
-      # Checkout
-      # ----------------------------------------------------------
       - name: Checkout
         uses: actions/checkout@v6
 
-      # ----------------------------------------------------------
-      # Validate CSV
-      # ----------------------------------------------------------
+      - name: Show workflow / branch information
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Repository : $GITHUB_REPOSITORY"
+          echo "Branch     : $GITHUB_REF_NAME"
+          echo "SHA        : $GITHUB_SHA"
+          echo "Workspace  : $GITHUB_WORKSPACE"
+          echo "Workflow   : $GITHUB_WORKFLOW"
+
+          echo
+          echo "Git status:"
+          git status --short --branch
+
       - name: Validate CSV file
         shell: bash
         run: |
@@ -101,22 +127,25 @@ jobs:
 
           if [[ ! -f "$CSV_PATH" ]]; then
             echo "::error::CSV file not found: $CSV_PATH"
+
             echo
             echo "Available CSV files:"
-            find "$GITHUB_WORKSPACE" -maxdepth 3 -type f -name "*.csv" -print || true
+            find "$GITHUB_WORKSPACE" \
+              -type f \
+              -name "*.csv" \
+              -print \
+              | sort || true
+
             exit 1
           fi
 
           echo "Using CSV:"
-          echo "  $CSV_PATH"
+          echo "$CSV_PATH"
 
           echo
           echo "CSV header:"
           head -n 1 "$CSV_PATH"
 
-      # ----------------------------------------------------------
-      # Resolve BBS URL
-      # ----------------------------------------------------------
       - name: Resolve BBS_BASE_URL
         shell: bash
         env:
@@ -128,7 +157,7 @@ jobs:
 
           if [[ -z "$BBS_BASE_URL" ]]; then
             echo "::error::BBS_BASE_URL is not set."
-            echo "::error::Set BBS_BASE_URL as an Actions variable on the '${{ inputs.environment }}' environment or repository."
+            echo "::error::Set it as an Actions variable on environment '${{ inputs.environment }}'."
             exit 1
           fi
 
@@ -136,9 +165,6 @@ jobs:
 
           echo "Resolved BBS_BASE_URL=${BBS_BASE_URL}"
 
-      # ----------------------------------------------------------
-      # Install jq
-      # ----------------------------------------------------------
       - name: Install jq
         shell: bash
         run: |
@@ -151,33 +177,17 @@ jobs:
 
           jq --version
 
-      # ----------------------------------------------------------
-      # Prepare dedicated precheck working directory
-      # ----------------------------------------------------------
       - name: Prepare precheck working directory
         shell: bash
         run: |
           set -euo pipefail
 
-          PRECHECK_DIR="${RUNNER_TEMP}/bbs2gh-prechecks"
+          mkdir -p "${RUNNER_TEMP}/bbs2gh-prechecks"
 
-          rm -rf "$PRECHECK_DIR"
-          mkdir -p "$PRECHECK_DIR"
+          echo "Precheck working directory:"
+          echo "${RUNNER_TEMP}/bbs2gh-prechecks"
 
-          echo "PRECHECK_DIR=$PRECHECK_DIR" >> "$GITHUB_ENV"
-
-          echo "Precheck directory:"
-          echo "  $PRECHECK_DIR"
-
-      # ----------------------------------------------------------
-      # Run prechecks
-      #
-      # IMPORTANT:
-      # Do NOT immediately use `set -e` around the script because
-      # we need to capture its exit code and collect its output.
-      # ----------------------------------------------------------
-      - name: Run prechecks (0_prechecks.sh)
-        id: run-precheck
+      - name: Run prechecks
         shell: bash
         env:
           BBS_BASE_URL: ${{ env.BBS_BASE_URL }}
@@ -189,312 +199,193 @@ jobs:
           BITBUCKET_HOME: ${{ vars.BITBUCKET_HOME }}
           BBS_SHARED_HOME: ${{ vars.BBS_SHARED_HOME }}
           BBS_SSH_PORT: ${{ vars.BBS_SSH_PORT }}
-          BBS_ARCHIVE_DOWNLOAD_HOST: ${{ vars.BBS_ARCHIVE_DOWNLOAD_HOST }}
-          RUN_LARGE_FILE_SCAN: 'false'
+          SSH_USER: ${{ vars.SSH_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          RUN_LARGE_FILE_SCAN: "false"
         run: |
-          set -uo pipefail
+          set -euo pipefail
 
-          SCRIPT="$GITHUB_WORKSPACE/scripts/0_prechecks.sh"
-          CSV_PATH="$GITHUB_WORKSPACE/${CSV_FILE}"
+          chmod +x "$GITHUB_WORKSPACE"/scripts/*.sh || true
 
-          if [[ ! -f "$SCRIPT" ]]; then
-            echo "::error::Precheck script not found: $SCRIPT"
-            exit 1
-          fi
+          echo "Running:"
+          echo "$GITHUB_WORKSPACE/scripts/0_prechecks.sh"
 
-          chmod +x "$SCRIPT"
+          "$GITHUB_WORKSPACE/scripts/0_prechecks.sh" \
+            -c "$GITHUB_WORKSPACE/${CSV_FILE}"
 
-          echo "============================================================"
-          echo "Running prechecks"
-          echo "============================================================"
-          echo "Script: $SCRIPT"
-          echo "CSV:    $CSV_PATH"
-          echo "PWD:    $(pwd)"
-          echo "TEMP:   $PRECHECK_DIR"
-          echo "============================================================"
-          echo
-
-          # Run from the dedicated directory.
-          cd "$PRECHECK_DIR"
-
-          # Capture output while still displaying it in the Actions log.
-          "$SCRIPT" -c "$CSV_PATH" 2>&1 | tee "$PRECHECK_DIR/prechecks.log"
-
-          PRECHECK_EXIT_CODE=${PIPESTATUS[0]}
-
-          echo
-          echo "Precheck script exit code: $PRECHECK_EXIT_CODE"
-
-          echo "exit_code=$PRECHECK_EXIT_CODE" >> "$GITHUB_OUTPUT"
-
-          # Do not fail this step yet. The next step needs to collect
-          # diagnostics/output before we decide whether the job fails.
-          exit "$PRECHECK_EXIT_CODE"
-
-      # ----------------------------------------------------------
-      # Collect precheck output
-      #
-      # Search broadly because 0_prechecks.sh may create the CSV:
-      #   - in the current directory
-      #   - in GITHUB_WORKSPACE
-      #   - in scripts/
-      #   - in RUNNER_TEMP
-      # ----------------------------------------------------------
-      - name: Collect prechecks output
-        id: collect-precheck
+      - name: Locate precheck output
+        id: locate-precheck
         if: always()
         shell: bash
         run: |
-          set +e
+          set -euo pipefail
 
-          echo "============================================================"
-          echo "Searching for precheck output CSV"
-          echo "============================================================"
+          echo "Searching for precheck output CSV..."
 
-          FOUND_CSV=""
-
-          SEARCH_ROOTS=(
-            "$GITHUB_WORKSPACE"
-            "$PRECHECK_DIR"
-            "$RUNNER_TEMP"
+          mapfile -t files < <(
+            find "$GITHUB_WORKSPACE" "$RUNNER_TEMP" \
+              -type f \
+              \( \
+                -name "bbs_pr_validation_output-*.csv" \
+                -o \
+                -name "bbs_pr_validation_output.csv" \
+              \) \
+              -print 2>/dev/null \
+              | sort
           )
 
-          for root in "${SEARCH_ROOTS[@]}"; do
-            if [[ -d "$root" ]]; then
-              echo
-              echo "Searching: $root"
+          if [[ "${#files[@]}" -eq 0 ]]; then
+            echo "::warning::No precheck output CSV found."
 
-              candidate=$(find "$root" \
-                -type f \
-                -name 'bbs_pr_validation_output-*.csv' \
-                -print 2>/dev/null \
-                | sort \
-                | tail -n 1)
-
-              if [[ -n "$candidate" ]]; then
-                echo "Found candidate:"
-                echo "  $candidate"
-
-                FOUND_CSV="$candidate"
-                break
-              fi
-            fi
-          done
-
-          # Also check specifically for any CSV that may have been created
-          # with a slightly different path/name.
-          if [[ -z "$FOUND_CSV" ]]; then
             echo
-            echo "No exact bbs_pr_validation_output-*.csv found."
-            echo
-            echo "All CSV files under workspace/temp:"
+            echo "CSV files currently present:"
             find "$GITHUB_WORKSPACE" "$RUNNER_TEMP" \
               -type f \
               -name "*.csv" \
               -print 2>/dev/null \
-              | sort \
-              | head -200 || true
+              | sort || true
+
+            echo "precheck_csv=" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
 
-          if [[ -n "$FOUND_CSV" && -f "$FOUND_CSV" ]]; then
+          echo "Found precheck CSV files:"
 
-            echo
-            echo "Using precheck output:"
-            echo "  $FOUND_CSV"
+          for file in "${files[@]}"; do
+            echo "  $file"
+          done
 
-            # Always copy it into the workspace root so that:
-            #   1. summary can find it
-            #   2. artifact upload can find it
-            #
-            # Keep the original filename.
-            cp -f "$FOUND_CSV" "$GITHUB_WORKSPACE/$(basename "$FOUND_CSV")"
+          out_csv="${files[0]}"
 
-            NORMALIZED="$GITHUB_WORKSPACE/$(basename "$FOUND_CSV")"
+          echo
+          echo "Using precheck output:"
+          echo "$out_csv"
 
-            echo "normalized_csv=$NORMALIZED" >> "$GITHUB_OUTPUT"
+          echo "precheck_csv=$out_csv" >> "$GITHUB_OUTPUT"
 
-            echo
-            echo "Precheck output copied to:"
-            echo "  $NORMALIZED"
+          # Copy the result to a predictable location so subsequent steps
+          # and artifact upload do not depend on where the script created it.
+          cp "$out_csv" \
+            "${RUNNER_TEMP}/bbs2gh-prechecks/bbs_pr_validation_output.csv"
 
-            echo
-            echo "CSV header:"
-            head -n 1 "$NORMALIZED" || true
-
-            echo
-            echo "CSV line count:"
-            wc -l "$NORMALIZED" || true
-
-          else
-            echo "::warning::No pre-check output CSV found."
-
-            echo
-            echo "Directory listing of PRECHECK_DIR:"
-            find "$PRECHECK_DIR" -maxdepth 3 -type f -print 2>/dev/null || true
-
-            echo
-            echo "Directory listing of workspace:"
-            find "$GITHUB_WORKSPACE" -maxdepth 3 -type f -print 2>/dev/null | sort | head -300 || true
-
-            echo
-            echo "Directory listing of runner temp:"
-            find "$RUNNER_TEMP" -maxdepth 4 -type f -print 2>/dev/null | sort | head -300 || true
-          fi
-
-          exit 0
-
-      # ----------------------------------------------------------
-      # Write precheck summary
-      # ----------------------------------------------------------
       - name: Collect prechecks output + write summary
         id: precheck-meta
         if: always()
         shell: bash
         run: |
-          set +e
+          set -euo pipefail
 
-          OUT_CSV=""
+          out_csv="${RUNNER_TEMP}/bbs2gh-prechecks/bbs_pr_validation_output.csv"
 
-          # First use the normalized CSV discovered by the previous step.
-          if [[ -n "${{ steps.collect-precheck.outputs.normalized_csv }}" ]] &&
-             [[ -f "${{ steps.collect-precheck.outputs.normalized_csv }}" ]]; then
-
-            OUT_CSV="${{ steps.collect-precheck.outputs.normalized_csv }}"
-
-          else
-
-            # Fallback search.
-            OUT_CSV=$(find "$GITHUB_WORKSPACE" "$RUNNER_TEMP" \
-              -type f \
-              -name 'bbs_pr_validation_output-*.csv' \
-              -print 2>/dev/null \
-              | sort \
-              | tail -n 1)
-
-          fi
-
-          if [[ -n "$OUT_CSV" && -f "$OUT_CSV" ]]; then
-
-            echo "Precheck CSV:"
-            echo "  $OUT_CSV"
-
-            open_pr_repos=$(
-              awk -F',' '
-                NR > 1 &&
-                $5 ~ /^[0-9]+$/ &&
-                ($5 + 0) > 0 {
-                  c++
-                }
-                END {
-                  print c + 0
-                }
-              ' "$OUT_CSV"
-            )
-
-            total=$(
-              awk -F',' '
-                NR > 1 {
-                  c++
-                }
-                END {
-                  print c + 0
-                }
-              ' "$OUT_CSV"
-            )
-
-            ready=$(
-              awk -F',' '
-                NR > 1 &&
-                $7 == "true" {
-                  c++
-                }
-                END {
-                  print c + 0
-                }
-              ' "$OUT_CSV"
-            )
-
-            echo "open_pr_repos=$open_pr_repos" >> "$GITHUB_OUTPUT"
-
-            {
-              echo "## 🔍 Pre-check Summary"
-              echo
-              echo "- **Total repos checked**: $total"
-              echo "- **Ready to migrate**: ✅ $ready"
-              echo "- **With open PRs**: $open_pr_repos"
-              echo
-              echo "> Open PRs are informational and do not block migration."
-              echo
-              echo "**Repo Details**"
-              echo
-              echo "| Project Key | Repo | Open PRs | Ready |"
-              echo "|---|---|---:|---|"
-
-              awk -F',' '
-                NR > 1 {
-                  mark = ($7 == "true" ? "✅" : "⏭️ skipped");
-                  printf(
-                    "| `%s` | `%s` | %s | %s |\n",
-                    $1,
-                    $3,
-                    $5,
-                    mark
-                  );
-                }
-              ' "$OUT_CSV"
-
-            } >> "$GITHUB_STEP_SUMMARY"
-
-          else
-
+          if [[ ! -f "$out_csv" ]]; then
             echo "open_pr_repos=0" >> "$GITHUB_OUTPUT"
+            echo "precheck_csv=" >> "$GITHUB_OUTPUT"
 
             {
-              echo "## 🔍 Pre-check Summary"
+              echo "## Pre-check Summary"
               echo
               echo "⚠️ **No pre-check output CSV found.**"
               echo
-              echo "The precheck script did not produce:"
+              echo "The precheck script did not create a recognizable output CSV."
               echo
-              echo '`bbs_pr_validation_output-*.csv`'
-              echo
-              echo "Check the **Run prechecks (0_prechecks.sh)** and **Collect prechecks output** steps for diagnostics."
-
+              echo "This usually means the precheck script failed before writing its output."
             } >> "$GITHUB_STEP_SUMMARY"
 
+            exit 0
           fi
 
-          exit 0
+          echo "Precheck output:"
+          echo "$out_csv"
 
-      # ----------------------------------------------------------
-      # Upload precheck CSV
-      # ----------------------------------------------------------
+          echo "precheck_csv=$out_csv" >> "$GITHUB_OUTPUT"
+
+          open_pr_repos=$(
+            awk -F',' '
+              NR > 1 &&
+              $5 ~ /^[0-9]+$/ &&
+              ($5 + 0) > 0 {
+                c++
+              }
+              END {
+                print c + 0
+              }
+            ' "$out_csv"
+          )
+
+          echo "open_pr_repos=$open_pr_repos" >> "$GITHUB_OUTPUT"
+
+          total=$(
+            awk -F',' '
+              NR > 1 {
+                c++
+              }
+              END {
+                print c + 0
+              }
+            ' "$out_csv"
+          )
+
+          ready=$(
+            awk -F',' '
+              NR > 1 &&
+              $7 == "true" {
+                c++
+              }
+              END {
+                print c + 0
+              }
+            ' "$out_csv"
+          )
+
+          {
+            echo "## Pre-check Summary"
+            echo
+            echo "- **Total repos checked**: $total"
+            echo "- **Ready to migrate**: ✅ $ready"
+            echo "- **With open PRs**: $open_pr_repos"
+            echo
+            echo "Open PRs are informational and do not block migration."
+            echo
+            echo "### Repo Details"
+            echo
+            echo "| Project Key | Repo | Open PRs | Ready |"
+            echo "|---|---|---:|---|"
+
+            awk -F',' '
+              NR > 1 {
+                mark = ($7 == "true" ? "✅" : "⏭️ skipped");
+
+                printf(
+                  "| `%s` | `%s` | %s | %s |\n",
+                  $1,
+                  $3,
+                  $5,
+                  mark
+                );
+              }
+            ' "$out_csv"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload prechecks output
         if: always()
         uses: actions/upload-artifact@v6
         with:
           name: bbs-prechecks-${{ github.run_id }}
           path: |
-            ${{ github.workspace }}/bbs_pr_validation_output-*.csv
-            ${{ env.PRECHECK_DIR }}/bbs_pr_validation_output-*.csv
-            ${{ env.PRECHECK_DIR }}/prechecks.log
+            ${{ runner.temp }}/bbs2gh-prechecks/bbs_pr_validation_output.csv
           retention-days: 30
           if-no-files-found: warn
 
-      # ----------------------------------------------------------
-      # Fail job if precheck script itself failed
-      #
-      # This happens LAST so diagnostics/artifacts are preserved.
-      # ----------------------------------------------------------
-      - name: Fail if prechecks failed
-        if: ${{ steps.run-precheck.outputs.exit_code != '0' }}
-        shell: bash
-        run: |
-          echo "::error::Precheck script failed with exit code ${{ steps.run-precheck.outputs.exit_code }}."
-          echo
-          echo "The local Bitbucket installation warning is not itself fatal."
-          echo "Review the precheck log above for the actual failure."
-          exit 1
+      - name: Upload precheck diagnostics
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: bbs-precheck-diagnostics-${{ github.run_id }}
+          path: |
+            ${{ github.workspace }}/**/bbs_pr_validation_output-*.csv
+            ${{ runner.temp }}/**/bbs_pr_validation_output-*.csv
+          retention-days: 30
+          if-no-files-found: warn
 
 
   # ============================================================
@@ -510,20 +401,22 @@ jobs:
     needs:
       - prechecks
 
-    if: ${{ always()
+    if: |
+      always()
       && inputs.run_migration == 'true'
       && (
         needs.prechecks.result == 'success'
-        || (
+        ||
+        (
           needs.prechecks.result == 'skipped'
           && inputs.run_pre_validation == 'false'
         )
       )
-    }}
 
     environment: bbs-migration-approval
 
     steps:
+
       - name: Approved
         shell: bash
         run: |
@@ -544,17 +437,18 @@ jobs:
       - prechecks
       - approval
 
-    if: ${{ always()
+    if: |
+      always()
       && inputs.run_migration == 'true'
       && needs.approval.result == 'success'
       && (
         needs.prechecks.result == 'success'
-        || (
+        ||
+        (
           needs.prechecks.result == 'skipped'
           && inputs.run_pre_validation == 'false'
         )
       )
-    }}
 
     environment: ${{ inputs.environment }}
 
@@ -565,26 +459,29 @@ jobs:
 
     steps:
 
-      # ----------------------------------------------------------
-      # Checkout
-      # ----------------------------------------------------------
       - name: Checkout
         uses: actions/checkout@v6
 
-      # ----------------------------------------------------------
-      # Migration start summary
-      # ----------------------------------------------------------
+      - name: Show migration environment
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Repository: $GITHUB_REPOSITORY"
+          echo "Branch: $GITHUB_REF_NAME"
+          echo "SHA: $GITHUB_SHA"
+          echo "CSV: $GITHUB_WORKSPACE/${CSV_FILE}"
+
       - name: Write migration start summary
         shell: bash
         run: |
           {
-            echo "⏳ Migration is in progress — results will appear here when the job completes."
+            echo "## Migration"
+            echo
+            echo "⏳ Migration is in progress."
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # ----------------------------------------------------------
-      # Resolve GitHub API
-      # ----------------------------------------------------------
-      - name: Resolve TARGET_API_URL + derive GH_HOST
+      - name: Resolve TARGET_API_URL and GH_HOST
         shell: bash
         env:
           VAR_TARGET_API_URL: ${{ vars.TARGET_API_URL }}
@@ -598,8 +495,10 @@ jobs:
             TARGET_API_URL="https://api.github.com"
           fi
 
-          host=$(echo "${TARGET_API_URL}" \
-            | sed -E 's#^https?://##; s#/.*$##')
+          host=$(
+            echo "$TARGET_API_URL" |
+            sed -E 's#^https?://##; s#/.*$##'
+          )
 
           GH_HOST="${host#api.}"
 
@@ -618,30 +517,26 @@ jobs:
 
           echo "BBS_BASE_URL=${BBS_BASE_URL}" >> "$GITHUB_ENV"
 
-          echo "Resolved BBS_BASE_URL=${BBS_BASE_URL}"
-
-      # ----------------------------------------------------------
-      # Credential check
-      # ----------------------------------------------------------
-      - name: Check credentials are visible to this job
+      - name: Check credentials
         shell: bash
         env:
           GH_PAT_CHECK: ${{ secrets.GH_PAT }}
+          BBS_PAT_CHECK: ${{ secrets.BBS_PAT }}
         run: |
           set -euo pipefail
 
-          if [[ -z "${GH_PAT_CHECK}" ]]; then
+          if [[ -z "$GH_PAT_CHECK" ]]; then
             echo "::error::GH_PAT is empty."
-            echo "::error::Add GH_PAT to the '${{ inputs.environment }}' environment or repository."
             exit 1
+          fi
+
+          if [[ -z "$BBS_PAT_CHECK" && -z "${{ secrets.BBS_PASSWORD }}" ]]; then
+            echo "::warning::Neither BBS_PAT nor BBS_PASSWORD appears to be configured."
           fi
 
           echo "GH_PAT is present."
 
-      # ----------------------------------------------------------
-      # Verify GitHub CLI
-      # ----------------------------------------------------------
-      - name: Verify GitHub CLI auth
+      - name: Verify GitHub CLI authentication
         shell: bash
         run: |
           set -euo pipefail
@@ -650,13 +545,10 @@ jobs:
 
           gh api user \
             --hostname "${GH_HOST}" \
-            --jq '.login' \
-            | xargs echo "Authenticated as:"
+            --jq '.login' |
+            xargs echo "Authenticated as:"
 
-      # ----------------------------------------------------------
-      # Install jq
-      # ----------------------------------------------------------
-      - name: Install dependencies (jq)
+      - name: Install dependencies
         shell: bash
         run: |
           set -euo pipefail
@@ -666,13 +558,12 @@ jobs:
             sudo apt-get install -y jq
           fi
 
-      # ----------------------------------------------------------
-      # Install gh-bbs2gh
-      # ----------------------------------------------------------
+          jq --version
+
       - name: Install gh-bbs2gh extension
         shell: bash
         env:
-          GH_TOKEN: ''
+          GH_TOKEN: ""
           GH_HOST: github.com
         run: |
           set -euo pipefail
@@ -685,46 +576,36 @@ jobs:
 
           gh bbs2gh --version
 
-      # ----------------------------------------------------------
-      # Normalize migration CSV
-      # ----------------------------------------------------------
-      - name: Normalize CSV header
+      - name: Normalize CSV
         shell: bash
         run: |
           set -euo pipefail
 
           f="$GITHUB_WORKSPACE/${CSV_FILE}"
 
-          [[ -f "$f" ]] || {
+          if [[ ! -f "$f" ]]; then
             echo "::error::CSV not found: $f"
             exit 1
-          }
+          fi
 
           sed -i 's/\r$//' "$f"
           sed -i 's/, */,/g' "$f"
           sed -i '1s/^\xEF\xBB\xBF//' "$f"
 
-          echo "CSV header after normalization:"
+          echo "CSV header:"
           head -n 1 "$f"
 
-      # ----------------------------------------------------------
-      # Migration working directory
-      # ----------------------------------------------------------
       - name: Create migration working directory
         shell: bash
         run: |
           set -euo pipefail
 
-          rm -rf "${RUNNER_TEMP}/bbs2gh-run"
           mkdir -p "${RUNNER_TEMP}/bbs2gh-run"
 
-      # ----------------------------------------------------------
-      # Clean GH auth
-      # ----------------------------------------------------------
-      - name: Prepare clean gh auth for migration
+      - name: Prepare clean GitHub CLI authentication
         shell: bash
         env:
-          GH_TOKEN: ''
+          GH_TOKEN: ""
         run: |
           set -euo pipefail
 
@@ -733,42 +614,33 @@ jobs:
           rm -rf "$GH_CONFIG_DIR"
           mkdir -p "$GH_CONFIG_DIR"
 
-          echo "$GH_PAT" \
-            | gh auth login \
-                --hostname "$GH_HOST" \
-                --with-token
+          echo "$GH_PAT" |
+            gh auth login \
+              --hostname "$GH_HOST" \
+              --with-token
 
           gh auth status --hostname "$GH_HOST"
 
-      # ----------------------------------------------------------
-      # Run migration
-      # ----------------------------------------------------------
-      - name: Run migration (1_migration.sh)
+      - name: Run migration
         working-directory: ${{ runner.temp }}/bbs2gh-run
         env:
-          GH_TOKEN: ''
-
+          GH_TOKEN: ""
           BBS_BASE_URL: ${{ env.BBS_BASE_URL }}
           BBS_USERNAME: ${{ vars.BBS_USERNAME }}
           BBS_PASSWORD: ${{ secrets.BBS_PASSWORD }}
+          BBS_PAT: ${{ secrets.BBS_PAT }}
+          BBS_AUTH_TYPE: ${{ vars.BBS_AUTH_TYPE }}
           BBS_DISABLE_SSL_VERIFY: ${{ vars.BBS_DISABLE_SSL_VERIFY }}
-
           BITBUCKET_HOME: ${{ vars.BITBUCKET_HOME }}
           BBS_SHARED_HOME: ${{ vars.BBS_SHARED_HOME }}
           BBS_SSH_PORT: ${{ vars.BBS_SSH_PORT }}
           BBS_ARCHIVE_DOWNLOAD_HOST: ${{ vars.BBS_ARCHIVE_DOWNLOAD_HOST }}
-
           GH_PAT: ${{ secrets.GH_PAT }}
-
           SSH_USER: ${{ vars.SSH_USER }}
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
-
           TARGET_API_URL: ${{ env.TARGET_API_URL }}
-
           AZURE_STORAGE_CONNECTION_STRING: ${{ secrets.AZURE_STORAGE_CONNECTION_STRING }}
-
           LARGE_FILE_REPOS_CSV: ${{ env.LARGE_FILE_REPOS_CSV }}
-
         run: |
           set -euo pipefail
 
@@ -776,14 +648,31 @@ jobs:
 
           chmod +x "$GITHUB_WORKSPACE"/scripts/*.sh || true
 
-          "$GITHUB_WORKSPACE"/scripts/1_migration.sh \
+          "$GITHUB_WORKSPACE/scripts/1_migration.sh" \
             --csv "$GITHUB_WORKSPACE/${CSV_FILE}" \
             --max-concurrent "${{ inputs.max_concurrent }}" \
             --target-api-url "${TARGET_API_URL}"
 
-      # ----------------------------------------------------------
-      # Upload migration logs
-      # ----------------------------------------------------------
+      - name: Locate migration output
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Searching for migration output..."
+
+          find "${RUNNER_TEMP}/bbs2gh-run" \
+            -type f \
+            \( \
+              -name "repo_migration_output-*.csv" \
+              -o \
+              -name "*.log" \
+              -o \
+              -name "migration-*.txt" \
+            \) \
+            -print 2>/dev/null \
+            | sort || true
+
       - name: Upload migration logs
         if: always()
         uses: actions/upload-artifact@v6
@@ -795,9 +684,6 @@ jobs:
           retention-days: 90
           if-no-files-found: warn
 
-      # ----------------------------------------------------------
-      # Upload migration output
-      # ----------------------------------------------------------
       - name: Upload migration output CSV
         if: always()
         uses: actions/upload-artifact@v6
@@ -808,30 +694,29 @@ jobs:
           retention-days: 90
           if-no-files-found: warn
 
-      # ----------------------------------------------------------
-      # Migration summary
-      # ----------------------------------------------------------
-      - name: Write migration step summary
+      - name: Write migration summary
         if: always()
         shell: bash
         run: |
           set -euo pipefail
 
           out_csv=$(
-            ls -1t \
-              "${{ runner.temp }}/bbs2gh-run"/repo_migration_output-*.csv \
-              2>/dev/null \
-              | head -n 1 \
-              || true
+            find "${RUNNER_TEMP}/bbs2gh-run" \
+              -type f \
+              -name "repo_migration_output-*.csv" \
+              -print \
+              2>/dev/null |
+              sort |
+              tail -n 1
           )
 
           {
-            echo "## 📦 Migration Summary"
+            echo "## Migration Summary"
             echo
 
             if [[ -z "$out_csv" || ! -f "$out_csv" ]]; then
 
-              echo "⚠️ No migration output CSV found."
+              echo "⚠️ **No migration output CSV found.**"
 
             else
 
@@ -874,11 +759,10 @@ jobs:
 
               echo "- **Total repos**: $total"
               echo "- **Migrated**: ✅ $succeeded"
-              echo "- **Failed**: $failed"
-              echo "- **Skipped (large files)**: $skipped"
+              echo "- **Failed**: ❌ $failed"
+              echo "- **Skipped (large files)**: ⏭️ $skipped"
               echo
-
-              echo "**Repo-wise Results**"
+              echo "### Repo-wise Results"
               echo
               echo "| Project Key | BBS Repo | GitHub Org | GitHub Repo | Status | Log |"
               echo "|---|---|---|---|---|---|"
@@ -890,12 +774,8 @@ jobs:
 
                   mark = (
                     $7 == "Success"
-                      ? "✅"
-                      : (
-                          $7 == "Skipped - Large Files"
-                            ? "⏭️"
-                            : "❌"
-                        )
+                    ? "✅"
+                    : ($7 == "Skipped - Large Files" ? "⏭️" : "❌")
                   )
 
                   printf(
@@ -914,9 +794,9 @@ jobs:
               if [[ "$skipped" -gt 0 ]]; then
 
                 echo
-                echo "**⏭️ Deferred for Git LFS migration**"
+                echo "### ⏭️ Deferred for Git LFS migration"
                 echo
-                echo "These repositories were skipped because they were flagged by the Git LFS scan."
+                echo "These repositories were skipped because large files were detected."
                 echo
                 echo "| Project Key | BBS Repo | GitHub Org | GitHub Repo |"
                 echo "|---|---|---|---|"
@@ -926,7 +806,7 @@ jobs:
                     for (i = 1; i <= NF; i++)
                       gsub(/"/, "", $i)
 
-                    if ($7 == "Skipped - Large Files")
+                    if ($7 == "Skipped - Large Files") {
                       printf(
                         "| `%s` | `%s` | `%s` | `%s` |\n",
                         $1,
@@ -934,6 +814,7 @@ jobs:
                         $4,
                         $5
                       )
+                    }
                   }
                 ' "$out_csv"
 
@@ -959,17 +840,18 @@ jobs:
 
     environment: ${{ inputs.environment }}
 
-    if: ${{ always()
+    if: |
+      always()
       && inputs.run_post_validation == 'true'
       && needs.migrate.result != 'cancelled'
       && (
         needs.migrate.result == 'success'
-        || (
+        ||
+        (
           needs.migrate.result == 'skipped'
           && inputs.run_migration == 'false'
         )
       )
-    }}
 
     env:
       GH_TOKEN: ${{ secrets.GH_PAT }}
@@ -977,26 +859,19 @@ jobs:
 
     steps:
 
-      # ----------------------------------------------------------
-      # Checkout
-      # ----------------------------------------------------------
       - name: Checkout
         uses: actions/checkout@v6
 
-      # ----------------------------------------------------------
-      # Validation start summary
-      # ----------------------------------------------------------
       - name: Write validation start summary
         shell: bash
         run: |
           {
-            echo "⏳ Validation is in progress — results will appear here when the job completes."
+            echo "## Post-migration Validation"
+            echo
+            echo "⏳ Validation is in progress."
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # ----------------------------------------------------------
-      # Resolve GitHub API
-      # ----------------------------------------------------------
-      - name: Resolve TARGET_API_URL + derive GH_HOST
+      - name: Resolve TARGET_API_URL and GH_HOST
         shell: bash
         env:
           VAR_TARGET_API_URL: ${{ vars.TARGET_API_URL }}
@@ -1010,8 +885,10 @@ jobs:
             TARGET_API_URL="https://api.github.com"
           fi
 
-          host=$(echo "${TARGET_API_URL}" \
-            | sed -E 's#^https?://##; s#/.*$##')
+          host=$(
+            echo "$TARGET_API_URL" |
+            sed -E 's#^https?://##; s#/.*$##'
+          )
 
           GH_HOST="${host#api.}"
 
@@ -1027,14 +904,7 @@ jobs:
 
           echo "BBS_BASE_URL=${BBS_BASE_URL}" >> "$GITHUB_ENV"
 
-          echo "Resolved TARGET_API_URL=${TARGET_API_URL}"
-          echo "Resolved GH_HOST=${GH_HOST}"
-          echo "Resolved BBS_BASE_URL=${BBS_BASE_URL}"
-
-      # ----------------------------------------------------------
-      # Install dependencies
-      # ----------------------------------------------------------
-      - name: Install dependencies (jq, python3)
+      - name: Install dependencies
         shell: bash
         run: |
           set -euo pipefail
@@ -1047,20 +917,14 @@ jobs:
 
           fi
 
-      # ----------------------------------------------------------
-      # Validation directory
-      # ----------------------------------------------------------
       - name: Create validation working directory
         shell: bash
         run: |
           set -euo pipefail
 
-          rm -rf "${RUNNER_TEMP}/bbs2gh-validate"
           mkdir -p "${RUNNER_TEMP}/bbs2gh-validate"
+          mkdir -p "${RUNNER_TEMP}/bbs2gh-migrate-out"
 
-      # ----------------------------------------------------------
-      # Download migration output
-      # ----------------------------------------------------------
       - name: Download migration output CSV
         continue-on-error: true
         uses: actions/download-artifact@v6
@@ -1068,121 +932,158 @@ jobs:
           name: migration-output-csv-${{ github.run_id }}
           path: ${{ runner.temp }}/bbs2gh-migrate-out
 
-      # ----------------------------------------------------------
-      # Build validation CSV
-      # ----------------------------------------------------------
+      - name: Inspect downloaded migration CSV
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Downloaded migration artifacts:"
+
+          find "${RUNNER_TEMP}/bbs2gh-migrate-out" \
+            -type f \
+            -print \
+            2>/dev/null |
+            sort || true
+
       - name: Build filtered CSV
         id: filter-csv
         shell: bash
         run: |
           set -euo pipefail
 
-          filtered="${{ runner.temp }}/bbs2gh-validate/repos-validated.csv"
-
-          mkdir -p "$(dirname "$filtered")"
+          filtered="${RUNNER_TEMP}/bbs2gh-validate/repos-validated.csv"
 
           mapfile -t mig_csvs < <(
-            ls -1 \
-              "${{ runner.temp }}/bbs2gh-migrate-out"/repo_migration_output-*.csv \
-              2>/dev/null \
-              || true
+            find "${RUNNER_TEMP}/bbs2gh-migrate-out" \
+              -type f \
+              -name "repo_migration_output-*.csv" \
+              -print \
+              2>/dev/null |
+              sort
           )
 
           if [[ "${#mig_csvs[@]}" -eq 0 ]]; then
 
-            echo "::warning::No migration output CSV found — falling back to full repos.csv"
+            echo "::warning::No migration output CSV found."
 
-            tr -d '\r' < "$GITHUB_WORKSPACE/${CSV_FILE}" \
-              | sed '1s/^\xEF\xBB\xBF//' \
-              | grep -v '^[[:space:]]*$' \
-              > "$filtered"
+            echo "Falling back to the original CSV."
 
-            count=$(
-              awk 'NR > 1' "$filtered" \
-                | wc -l \
-                | tr -d ' '
-            )
+            {
+              echo "project-key,project-name,repo,github_org,github_repo,gh_repo_visibility"
+
+              tail -n +2 \
+                "$GITHUB_WORKSPACE/${CSV_FILE}" |
+                tr -d '\r' |
+                sed 's/^\xEF\xBB\xBF//' |
+                awk -F',' '
+                  NF >= 5 {
+                    print $1 "," $2 "," $3 "," $4 "," $5 "," $6
+                  }
+                '
+
+            } > "$filtered"
 
           else
+
+            echo "Using migration output CSVs:"
+
+            for c in "${mig_csvs[@]}"; do
+              echo "  $c"
+            done
 
             echo "project-key,project-name,repo,github_org,github_repo,gh_repo_visibility" \
               > "$filtered"
 
             for c in "${mig_csvs[@]}"; do
 
-              echo "Reading migration output: $c" >&2
+              echo "Reading migration output: $c"
 
-              tr -d '\r' < "$c" \
-                | awk -F',' '
-                    NR > 1 &&
-                    NF >= 6 {
-                      gsub(/"/, "", $7)
+              tr -d '\r' < "$c" |
+                awk -F',' '
+                  NR > 1 &&
+                  NF >= 7 {
 
-                      if ($7 == "Success")
-                        print $1 "," $2 "," $3 "," $4 "," $5 "," $6
+                    for (i = 1; i <= NF; i++)
+                      gsub(/"/, "", $i)
+
+                    if ($7 == "Success") {
+                      print \
+                        $1 "," \
+                        $2 "," \
+                        $3 "," \
+                        $4 "," \
+                        $5 "," \
+                        $6
                     }
-                  '
+                  }
+                ' \
+                >> "$filtered"
 
-            done \
-              | grep -v '^[[:space:]]*$' \
-              | sort -u \
-              >> "$filtered"
-
-            count=$(
-              awk 'NR > 1' "$filtered" \
-                | wc -l \
-                | tr -d ' '
-            )
-
-            echo "Repos to validate: $count"
+            done
 
           fi
+
+          # Remove blank lines and duplicate rows.
+          {
+            head -n 1 "$filtered"
+
+            tail -n +2 "$filtered" |
+              grep -v '^[[:space:]]*$' |
+              sort -u
+
+          } > "${filtered}.tmp"
+
+          mv "${filtered}.tmp" "$filtered"
+
+          count=$(
+            awk '
+              NR > 1 { c++ }
+              END { print c + 0 }
+            ' "$filtered"
+          )
 
           echo "count=$count" >> "$GITHUB_OUTPUT"
           echo "filtered_csv=$filtered" >> "$GITHUB_OUTPUT"
 
           echo
-          echo "Filtered CSV header:"
-          head -n 1 "$filtered" | cat -A
-
-          echo
           echo "Filtered CSV:"
           cat "$filtered"
+
+          echo
+          echo "Parsed CSV header:"
 
           python3 - "$filtered" <<'PY'
           import csv
           import sys
 
-          path = sys.argv[1]
-
           with open(
-              path,
+              sys.argv[1],
               encoding="utf-8-sig",
               newline=""
           ) as handle:
+
               reader = csv.reader(handle)
-              print("Parsed columns:", next(reader))
+
+              try:
+                  print(next(reader))
+              except StopIteration:
+                  print("EMPTY CSV")
           PY
 
-      # ----------------------------------------------------------
-      # Skip validation when nothing succeeded
-      # ----------------------------------------------------------
-      - name: Skip validation if no repos succeeded
+      - name: Skip validation if no repositories
         if: steps.filter-csv.outputs.count == '0'
         shell: bash
         run: |
-          echo "::notice::No repositories migrated successfully."
+          echo "::notice::No repositories available for validation."
+          echo
           echo "ℹ️ No repositories were successfully migrated — validation skipped." \
             >> "$GITHUB_STEP_SUMMARY"
 
-      # ----------------------------------------------------------
-      # Prepare GitHub auth
-      # ----------------------------------------------------------
-      - name: Prepare clean gh auth for validation
+      - name: Prepare clean GitHub CLI authentication
         if: steps.filter-csv.outputs.count != '0'
         shell: bash
         env:
-          GH_TOKEN: ''
+          GH_TOKEN: ""
         run: |
           set -euo pipefail
 
@@ -1190,32 +1091,26 @@ jobs:
 
           mkdir -p "$GH_CONFIG_DIR"
 
-          echo "$GH_PAT" \
-            | gh auth login \
-                --hostname "$GH_HOST" \
-                --with-token
+          echo "$GH_PAT" |
+            gh auth login \
+              --hostname "$GH_HOST" \
+              --with-token
 
           gh auth status --hostname "$GH_HOST"
 
-      # ----------------------------------------------------------
-      # Run validation
-      # ----------------------------------------------------------
-      - name: Run validation (2_validation.sh)
+      - name: Run validation
         if: steps.filter-csv.outputs.count != '0'
         working-directory: ${{ runner.temp }}/bbs2gh-validate
         env:
-          GH_TOKEN: ''
-
+          GH_TOKEN: ""
           BBS_BASE_URL: ${{ env.BBS_BASE_URL }}
           BBS_PAT: ${{ secrets.BBS_PAT }}
           BBS_AUTH_TYPE: ${{ vars.BBS_AUTH_TYPE }}
           BBS_USERNAME: ${{ vars.BBS_USERNAME }}
           BBS_PASSWORD: ${{ secrets.BBS_PASSWORD }}
           BBS_DISABLE_SSL_VERIFY: ${{ vars.BBS_DISABLE_SSL_VERIFY }}
-
           COMMIT_CHECK: ${{ vars.COMMIT_CHECK }}
           FAIL_ON_VALIDATION_FAILURES: ${{ vars.FAIL_ON_VALIDATION_FAILURES }}
-
         run: |
           set -euo pipefail
 
@@ -1223,37 +1118,38 @@ jobs:
 
           chmod +x "$GITHUB_WORKSPACE"/scripts/*.sh || true
 
-          "$GITHUB_WORKSPACE"/scripts/2_validation.sh \
+          "$GITHUB_WORKSPACE/scripts/2_validation.sh" \
             -c "${{ steps.filter-csv.outputs.filtered_csv }}" \
             -b "${BBS_BASE_URL}"
 
-      # ----------------------------------------------------------
-      # Validation summary
-      # ----------------------------------------------------------
-      - name: Write validation step summary
+      - name: Write validation summary
         if: always()
         shell: bash
         run: |
           set -euo pipefail
 
           csv=$(
-            ls -1t \
-              "$GITHUB_WORKSPACE"/validation-summary.csv \
-              2>/dev/null \
-              | head -n 1 \
-              || true
+            find "$GITHUB_WORKSPACE" \
+              -type f \
+              -name "validation-summary.csv" \
+              -print \
+              2>/dev/null |
+              sort |
+              tail -n 1
           )
 
           md=$(
-            ls -1t \
-              "$GITHUB_WORKSPACE"/validation_summary_*.md \
-              2>/dev/null \
-              | head -n 1 \
-              || true
+            find "$GITHUB_WORKSPACE" \
+              -type f \
+              -name "validation_summary_*.md" \
+              -print \
+              2>/dev/null |
+              sort |
+              tail -n 1
           )
 
           {
-            echo "## 🔍 Validation Summary"
+            echo "## Validation Summary"
             echo
 
             if [[ -z "$csv" || ! -f "$csv" ]]; then
@@ -1286,14 +1182,14 @@ jobs:
 
               echo "- **Total repos validated**: $total"
               echo "- **Fully matching**: ✅ $passed"
-              echo "- **With discrepancies**: $failed"
+              echo "- **With discrepancies**: ❌ $failed"
 
             fi
 
             if [[ -n "$md" && -f "$md" ]]; then
 
               echo
-              echo "**Repo-wise Results**"
+              echo "### Repo-wise Results"
               echo
 
               cat "$md"
@@ -1302,9 +1198,6 @@ jobs:
 
           } > "$GITHUB_STEP_SUMMARY"
 
-      # ----------------------------------------------------------
-      # Upload validation outputs
-      # ----------------------------------------------------------
       - name: Upload validation outputs
         if: always()
         uses: actions/upload-artifact@v6
