@@ -395,8 +395,17 @@ jobs:
             exit 0
           fi
 
-          SCRIPT_PATH="$GITHUB_WORKSPACE/3_failed_repo_api_validation.sh"
-          if [[ -f "$SCRIPT_PATH" ]]; then
+          SCRIPT_PATH=""
+          for candidate in \
+            "$GITHUB_WORKSPACE/3_failed_repo_api_validation.sh" \
+            "$GITHUB_WORKSPACE/scripts/3_failed_repo_api_validation.sh"; do
+            if [[ -f "$candidate" ]]; then
+              SCRIPT_PATH="$candidate"
+              break
+            fi
+          done
+
+          if [[ -n "$SCRIPT_PATH" ]]; then
             cp "$SCRIPT_PATH" "$PWD/3_failed_repo_api_validation.sh"
             chmod +x "$PWD/3_failed_repo_api_validation.sh"
             GITHUB_API_URL="${TARGET_API_URL:-https://api.github.com}" \
@@ -404,7 +413,7 @@ jobs:
             GH_PAT="${GH_PAT}" \
             ./3_failed_repo_api_validation.sh
           else
-            echo "::warning::3_failed_repo_api_validation.sh not found at repo root; skipping failed-repo validation."
+            echo "::warning::3_failed_repo_api_validation.sh not found in repo root or scripts/; skipping failed-repo validation."
           fi
 
       - name: Upload failed repo validation artifacts
