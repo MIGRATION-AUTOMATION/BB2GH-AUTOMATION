@@ -351,6 +351,32 @@ jobs:
             --max-concurrent "${{ inputs.max_concurrent }}" \
             --target-api-url "${TARGET_API_URL}"
 
+      - name: Prepare repos_with_status.csv for failed-repo validation
+        if: ${{ success() }}
+        shell: bash
+        working-directory: ${{ runner.temp }}/bbs2gh-run
+        run: |
+          set -euo pipefail
+          out_csv=$(ls -1t "$PWD"/repo_migration_output-*.csv 2>/dev/null | head -n 1 || true)
+
+          if [[ -z "$out_csv" || ! -f "$out_csv" ]]; then
+            echo "::warning::No repo_migration_output-*.csv found in $PWD; skipping failed repo validation."
+            exit 0
+          fi
+
+          echo "org,teamproject,repo,github_org,github_repo,gh_repo_visibility,MigrationStatus,Migration_ID" > "$PWD/repos_with_status.csv"
+
+          awk -F',' 'NR>1 {
+            for (i = 1; i <= NF; i++) gsub(/"/, "", $i);
+            status = $7;
+            gsub(/\r/, "", status);
+            if (status == "Failure") status = "Failed";
+            print $1","$2","$3","$4","$5","$6","status","
+          }' "$out_csv" >> "$PWD/repos_with_status.csv"
+
+          echo "Prepared repos_with_status.csv from $out_csv"
+          head -n 5 "$PWD/repos_with_status.csv"
+
       - name: Validate failed repository migration status
         if: ${{ success() }}
         shell: bash
@@ -364,7 +390,12 @@ jobs:
           set -euo pipefail
           export GH_CONFIG_DIR="$RUNNER_TEMP/gh-dr"
 
-          SCRIPT_PATH="$GITHUB_WORKSPACE/scripts/3_failed_repo_api_validation.sh"
+          if [[ ! -f "$PWD/repos_with_status.csv" ]]; then
+            echo "::warning::repos_with_status.csv was not generated; skipping failed-repo validation."
+            exit 0
+          fi
+
+          SCRIPT_PATH="$GITHUB_WORKSPACE/3_failed_repo_api_validation.sh"
           if [[ -f "$SCRIPT_PATH" ]]; then
             cp "$SCRIPT_PATH" "$PWD/3_failed_repo_api_validation.sh"
             chmod +x "$PWD/3_failed_repo_api_validation.sh"
@@ -373,7 +404,7 @@ jobs:
             GH_PAT="${GH_PAT}" \
             ./3_failed_repo_api_validation.sh
           else
-            echo "::warning::3_failed_repo_api_validation.sh not found under scripts/; skipping failed-repo validation."
+            echo "::warning::3_failed_repo_api_validation.sh not found at repo root; skipping failed-repo validation."
           fi
 
       - name: Upload failed repo validation artifacts
