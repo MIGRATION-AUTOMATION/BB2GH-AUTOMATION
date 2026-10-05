@@ -364,15 +364,16 @@ jobs:
           set -euo pipefail
           export GH_CONFIG_DIR="$RUNNER_TEMP/gh-dr"
 
-          if [[ -f "$GITHUB_WORKSPACE/3_failed_repo_api_validation.sh" ]]; then
-            cp "$GITHUB_WORKSPACE/3_failed_repo_api_validation.sh" "$PWD/3_failed_repo_api_validation.sh"
+          SCRIPT_PATH="$GITHUB_WORKSPACE/scripts/3_failed_repo_api_validation.sh"
+          if [[ -f "$SCRIPT_PATH" ]]; then
+            cp "$SCRIPT_PATH" "$PWD/3_failed_repo_api_validation.sh"
             chmod +x "$PWD/3_failed_repo_api_validation.sh"
             GITHUB_API_URL="${TARGET_API_URL:-https://api.github.com}" \
             GITHUB_TYPE="${GITHUB_TYPE:-GitHub}" \
             GH_PAT="${GH_PAT}" \
             ./3_failed_repo_api_validation.sh
           else
-            echo "::warning::3_failed_repo_api_validation.sh not found in the repo root; skipping failed-repo validation."
+            echo "::warning::3_failed_repo_api_validation.sh not found under scripts/; skipping failed-repo validation."
           fi
 
       - name: Upload failed repo validation artifacts
