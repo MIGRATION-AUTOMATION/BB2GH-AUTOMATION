@@ -371,7 +371,7 @@ jobs:
             status = $7;
             gsub(/\r/, "", status);
             if (status == "Failure") status = "Failed";
-            print $1","$2","$3","$4","$5","$6","status","
+            printf "%s,%s,%s,%s,%s,%s,%s,\n", $1, $2, $3, $4, $5, $6, status
           }' "$out_csv" >> "$PWD/repos_with_status.csv"
 
           echo "Prepared repos_with_status.csv from $out_csv"
