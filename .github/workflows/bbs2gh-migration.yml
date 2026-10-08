@@ -7,6 +7,7 @@ on:
         description: "Starting project index"
         required: true
         default: "1"
+
       end:
         description: "Ending project index"
         required: true
@@ -16,11 +17,17 @@ jobs:
   bbs-inventory:
     runs-on: ubuntu-latest
 
+    # IMPORTANT:
+    # Keep this if BBS_USER/BBS_USERNAME/BBS_PASSWORD
+    # are stored under the bbs-migration Environment.
+    environment: bbs-migration
+
     permissions:
       contents: read
 
     env:
-      BBS_USER: ${{ secrets.BBS_USER }}
+      # Use BBS_USERNAME as the source for BBS_USER
+      BBS_USER: ${{ secrets.BBS_USERNAME }}
       BBS_PASSWORD: ${{ secrets.BBS_PASSWORD }}
 
     steps:
@@ -52,6 +59,17 @@ jobs:
         shell: bash
         run: |
           chmod +x scripts/bbs_repo_inventory.sh
+
+      - name: Check secret availability
+        shell: bash
+        run: |
+          echo "========================================"
+          echo "Secret Availability Check"
+          echo "========================================"
+
+          echo "BBS_USERNAME available: ${{ secrets.BBS_USERNAME != '' }}"
+          echo "BBS_USER available:     ${{ secrets.BBS_USER != '' }}"
+          echo "BBS_PASSWORD available: ${{ secrets.BBS_PASSWORD != '' }}"
 
       - name: Verify BBS credentials
         shell: bash
