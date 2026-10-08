@@ -7,6 +7,7 @@ on:
         description: "Starting project index"
         required: true
         default: "1"
+
       end:
         description: "Ending project index"
         required: true
@@ -24,7 +25,7 @@ jobs:
       BBS_PASSWORD: ${{ secrets.BBS_PASSWORD }}
 
     steps:
-      - name: Checkout inventory script
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Verify files
@@ -33,19 +34,19 @@ jobs:
           echo "Working directory:"
           pwd
 
-          echo "Files:"
+          echo "Repository files:"
           ls -la
 
           echo "Checking required files..."
-          test -f bbs_repo_inventory.sh
+          test -f scripts/bbs_repo_inventory.sh
           test -f projects.csv
 
       - name: Make script executable
         shell: bash
         run: |
-          chmod +x bbs_repo_inventory.sh
+          chmod +x scripts/bbs_repo_inventory.sh
 
-      - name: Verify environment variables
+      - name: Verify BBS credentials
         shell: bash
         run: |
           if [[ -z "$BBS_USER" ]]; then
@@ -64,35 +65,34 @@ jobs:
       - name: Run BBS repository inventory
         shell: bash
         run: |
-          ./bbs_repo_inventory.sh \
+          ./scripts/bbs_repo_inventory.sh \
             -f projects.csv \
             -s "${{ inputs.start }}" \
             -e "${{ inputs.end }}" \
             -u "$BBS_USER:$BBS_PASSWORD"
 
-      - name: List generated files
+      - name: Show generated inventory
         if: always()
         shell: bash
         run: |
           echo "========================================"
-          echo "Generated Inventory Files"
+          echo "Generated files"
           echo "========================================"
 
-          echo ""
           echo "Output:"
-          find output -type f -maxdepth 3 -print 2>/dev/null || true
+          find scripts/output -type f -print 2>/dev/null || true
 
           echo ""
           echo "Logs:"
-          find logs -type f -maxdepth 3 -print 2>/dev/null || true
+          find scripts/logs -type f -print 2>/dev/null || true
 
-      - name: Upload inventory and logs
+      - name: Upload inventory artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: bbs-inventory-${{ github.run_number }}
           path: |
-            output/**
-            logs/**
+            scripts/output/**
+            scripts/logs/**
           if-no-files-found: warn
           retention-days: 7
