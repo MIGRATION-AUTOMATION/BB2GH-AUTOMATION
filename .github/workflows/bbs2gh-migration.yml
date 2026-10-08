@@ -7,13 +7,10 @@ on:
         description: "Starting project index"
         required: true
         default: "1"
-        type: string
-
       end:
         description: "Ending project index"
         required: true
         default: "4"
-        type: string
 
 jobs:
   bbs-inventory:
@@ -27,50 +24,35 @@ jobs:
       BBS_PASSWORD: ${{ secrets.BBS_PASSWORD }}
 
     steps:
-      # ---------------------------------------------------------
-      # Checkout repository
-      # ---------------------------------------------------------
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # ---------------------------------------------------------
-      # Verify required files
-      # ---------------------------------------------------------
-      - name: Verify required files
+      - name: Verify files
         shell: bash
         run: |
           echo "========================================"
-          echo "Repository Information"
+          echo "Repository"
           echo "========================================"
 
-          echo "Working directory:"
           pwd
-
-          echo ""
-          echo "Repository contents:"
           ls -la
 
           echo ""
           echo "Checking inventory script..."
           test -f scripts/bbs_repo_inventory.sh
-          echo "OK: scripts/bbs_repo_inventory.sh"
+          echo "Inventory script found"
 
           echo ""
           echo "Checking projects.csv..."
           test -f projects.csv
-          echo "OK: projects.csv"
+          echo "projects.csv found"
 
-      # ---------------------------------------------------------
-      # Make script executable
-      # ---------------------------------------------------------
-      - name: Make inventory script executable
+      - name: Make script executable
         shell: bash
         run: |
           chmod +x scripts/bbs_repo_inventory.sh
 
-      # ---------------------------------------------------------
-      # Verify credentials
-      # ---------------------------------------------------------
       - name: Verify BBS credentials
         shell: bash
         run: |
@@ -91,14 +73,11 @@ jobs:
           echo "BBS_USER is set"
           echo "BBS_PASSWORD is set"
 
-      # ---------------------------------------------------------
-      # Run inventory
-      # ---------------------------------------------------------
       - name: Run BBS repository inventory
         shell: bash
         run: |
           echo "========================================"
-          echo "Running BBS Repository Inventory"
+          echo "BBS Repository Inventory"
           echo "========================================"
 
           echo "Start index: ${{ inputs.start }}"
@@ -110,10 +89,7 @@ jobs:
             -e "${{ inputs.end }}" \
             -u "$BBS_USER:$BBS_PASSWORD"
 
-      # ---------------------------------------------------------
-      # Display generated files
-      # ---------------------------------------------------------
-      - name: Display generated inventory files
+      - name: Show generated files
         if: always()
         shell: bash
         run: |
@@ -122,24 +98,13 @@ jobs:
           echo "========================================"
 
           echo ""
-          echo "Output directory:"
-          if [[ -d scripts/output ]]; then
-            find scripts/output -type f -print
-          else
-            echo "scripts/output does not exist"
-          fi
+          echo "Output:"
+          find scripts/output -type f -print 2>/dev/null || true
 
           echo ""
-          echo "Log directory:"
-          if [[ -d scripts/logs ]]; then
-            find scripts/logs -type f -print
-          else
-            echo "scripts/logs does not exist"
-          fi
+          echo "Logs:"
+          find scripts/logs -type f -print 2>/dev/null || true
 
-      # ---------------------------------------------------------
-      # Upload inventory and logs as artifact
-      # ---------------------------------------------------------
       - name: Upload inventory artifact
         if: always()
         uses: actions/upload-artifact@v4
