@@ -1,0 +1,5 @@
+project-key,project-name,url,repo-count,pr-count
+"BBSMIG","bbs-migration-demo","http://20.121.201.167:7990/projects/BBSMIG",11,14
+"BBSGHMIG","bbs2gh-migration","http://20.121.201.167:7990/projects/BBSGHMIG",1,0
+"TESTB","test1","http://20.121.201.167:7990/projects/TESTB",7,0
+"TEST","test2","http://20.121.201.167:7990/projects/TEST",2,0
