@@ -425,13 +425,11 @@ migrate_repository() {
       return 1
     fi
 
-    # Debug prints the exact command with selected storage + target-api-url
     printf '[%s] [DEBUG] gh bbs2gh migrate-repo --bbs-server-url %s --bbs-project %s --bbs-repo %s --github-org %s --github-repo %s %s --ssh-user %s --ssh-private-key %s --target-api-url %s --target-repo-visibility %s\n' \
       "$(date)" "${BBS_BASE_URL}" "${projectKey}" "${bbsRepoSlug}" "${github_org}" "${github_repo}" \
       "$(printf "%q " "${STORAGE_ARGS[@]}")" \
       "${SSH_USER}" "${resolvedKey}" "${TARGET_API_URL}" "${gh_repo_visibility}"
 
-    # Run migration: append output ONLY to log file (no tee to stdout)
     gh bbs2gh migrate-repo \
       --bbs-server-url "${BBS_BASE_URL}" \
       --bbs-project "${projectKey}" \
@@ -445,20 +443,25 @@ migrate_repository() {
       --ssh-user "${SSH_USER}" \
       --ssh-private-key "${resolvedKey}" \
       --target-api-url "${TARGET_API_URL}" \
-      --target-repo-visibility "${gh_repo_visibility}"
+      --target-repo-visibility "${gh_repo_visibility}" >>"${log_file}" 2>&1
 
-    # Assess log content
+    migration_id=$(grep -o "Migration in progress (ID: [^)]*" "${log_file}" | tail -1 | sed 's/.*ID: //' | xargs)
+    if [[ -z "${migration_id}" ]]; then
+      migration_id="Not Found"
+    fi
+    echo "${migration_id}" > "${log_file}.migration_id"
+
     if grep -q "No operation will be performed" "${log_file}"; then
-      printf '[%s] [FAILED] No operation performed - repository may already exist or migration was skipped\n' "$(date)"
+      printf '[%s] [FAILED] No operation performed - repository may already exist or migration was skipped\n' "$(date)" >> "${log_file}"
       return 1
     fi
     if ! grep -q "State: SUCCEEDED" "${log_file}"; then
-      printf '[%s] [FAILED] Migration did not reach SUCCEEDED state\n' "$(date)"
+      printf '[%s] [FAILED] Migration did not reach SUCCEEDED state\n' "$(date)" >> "${log_file}"
       return 1
     fi
 
     printf '[%s] [SUCCESS] Migration: %s/%s -> %s/%s\n' \
-      "$(date)" "${projectKey}" "${bbsRepoSlug}" "${github_org}" "${github_repo}"
+      "$(date)" "${projectKey}" "${bbsRepoSlug}" "${github_org}" "${github_repo}" >> "${log_file}"
     return 0
   } >> "${log_file}" 2>&1
 }
@@ -782,11 +785,17 @@ while (( ${#QUEUE[@]} > 0 )) || (( ${#JOB_PIDS[@]} > 0 )); do
         rm -f "${log_file}.result"
       fi
 
+      migration_id="Not Found"
+      if [[ -f "${log_file}.migration_id" ]]; then
+        migration_id=$(cat "${log_file}.migration_id" | xargs)
+        rm -f "${log_file}.migration_id"
+      fi
+
       if [[ "${result}" == "SUCCESS" ]]; then
-        MIGRATED+=("${repo_info}")
+        MIGRATED+=("${repo_info}"$'\t'"${migration_id}")
         update_repo_status_in_csv "${target_org}" "${target_repo}" "Success" "${log_file}"
       else
-        FAILED+=("${repo_info}")
+        FAILED+=("${repo_info}"$'\t'"${migration_id}")
         update_repo_status_in_csv "${target_org}" "${target_repo}" "Failure" "${log_file}"
       fi
 
@@ -819,6 +828,25 @@ if (( ${#SKIPPED_LARGE[@]} > 0 )); then
   done
 fi
 
+# --- Generate repos_with_status.csv for downstream stages ---
+
+echo "##[section]📄 Generating repos_with_status.csv for downstream stages..."
+STATUS_CSV="repos_with_status.csv"
+
+echo "project-key,project-name,repo,github_org,github_repo,gh_repo_visibility,MigrationStatus,Migration_ID" > "${STATUS_CSV}"
+
+for item in "${MIGRATED[@]}"; do
+  IFS=$'\t' read -r pk pn rs gh_org gh_repo vis migration_id <<< "${item}"
+  echo "${pk},${pn},${rs},${gh_org},${gh_repo},${vis},Success,${migration_id}" >> "${STATUS_CSV}"
+done
+
+for item in "${FAILED[@]}"; do
+  IFS=$'\t' read -r pk pn rs gh_org gh_repo vis migration_id <<< "${item}"
+  echo "${pk},${pn},${rs},${gh_org},${gh_repo},${vis},Failed,${migration_id}" >> "${STATUS_CSV}"
+done
+
+echo "##[section]✅ Generated ${STATUS_CSV} with ${#MIGRATED[@]} successful and ${#FAILED[@]} failed repositories"
+
 ############################################
 # 3-way exit code + GitHub Actions annotations
 ############################################
@@ -828,8 +856,8 @@ if (( ${#MIGRATED[@]} == 0 && ${#FAILED[@]} == 0 && ${#SKIPPED_LARGE[@]} > 0 ));
 
 elif (( ${#MIGRATED[@]} == 0 )); then
   echo "::error::No repositories were migrated successfully (0 succeeded out of ${total_repos})."
-  for item in ${FAILED[@]+"${FAILED[@]}"}; do
-    IFS=$'\t' read -r pk _pn rs gh_org gh_repo _vis <<< "${item}"
+  for item in "${FAILED[@]}"; do
+    IFS=$'\t' read -r pk _pn rs gh_org gh_repo _vis _migration_id <<< "${item}"
     echo "::error::Failed: ${gh_org}/${gh_repo} (${pk}/${rs})"
   done
   exit 1
@@ -841,7 +869,7 @@ elif (( ${#FAILED[@]} == 0 )); then
 else
   echo "::warning::Migration completed with partial success: ${#MIGRATED[@]} succeeded, ${#FAILED[@]} failed, ${#SKIPPED_LARGE[@]} skipped out of ${total_repos} total"
   for item in "${FAILED[@]}"; do
-    IFS=$'\t' read -r pk _pn rs gh_org gh_repo _vis <<< "${item}"
+    IFS=$'\t' read -r pk _pn rs gh_org gh_repo _vis _migration_id <<< "${item}"
     echo "::warning::Failed: ${gh_org}/${gh_repo} (${pk}/${rs})"
   done
   exit 0
