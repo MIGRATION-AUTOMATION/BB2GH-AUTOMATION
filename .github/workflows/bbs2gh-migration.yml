@@ -366,13 +366,41 @@ jobs:
 
           echo "org,teamproject,repo,github_org,github_repo,gh_repo_visibility,MigrationStatus,Migration_ID" > "$PWD/repos_with_status.csv"
 
-          awk -F',' 'NR>1 {
-            for (i = 1; i <= NF; i++) gsub(/"/, "", $i);
-            status = $7;
-            gsub(/\r/, "", status);
-            if (status == "Failure") status = "Failed";
-            printf "%s,%s,%s,%s,%s,%s,%s,\n", $1, $2, $3, $4, $5, $6, status
-          }' "$out_csv" >> "$PWD/repos_with_status.csv"
+          while IFS=',' read -r project_key project_name repo github_org github_repo gh_visibility status log_file extra; do
+            [[ -z "${project_key:-}" ]] && continue
+            if [[ "$project_key" == "project-key" ]]; then
+              continue
+            fi
+
+            project_key="${project_key//\"/}"
+            project_name="${project_name//\"/}"
+            repo="${repo//\"/}"
+            github_org="${github_org//\"/}"
+            github_repo="${github_repo//\"/}"
+            gh_visibility="${gh_visibility//\"/}"
+            status="${status//\"/}"
+            log_file="${log_file//\"/}"
+            status="${status//$'\r'/}"
+
+            if [[ "$status" == "Failure" ]]; then
+              status="Failed"
+            fi
+
+            migration_id=""
+            for id_file in "$PWD"/migration-*.txt.migration_id; do
+              [[ -f "$id_file" ]] || continue
+              id_name="${id_file##*/}"
+              id_name="${id_name#migration-}"
+              id_name="${id_name%.txt.migration_id}"
+              if [[ "$id_name" == "$github_org-$github_repo-"* ]]; then
+                migration_id="$(tr -d '\r' < "$id_file" | xargs || true)"
+                break
+              fi
+            done
+
+            printf '%s,%s,%s,%s,%s,%s,%s,%s\n' \
+              "$project_key" "$project_name" "$repo" "$github_org" "$github_repo" "$gh_visibility" "$status" "$migration_id" >> "$PWD/repos_with_status.csv"
+          done < "$out_csv"
 
           echo "Prepared repos_with_status.csv from $out_csv"
           head -n 5 "$PWD/repos_with_status.csv"
