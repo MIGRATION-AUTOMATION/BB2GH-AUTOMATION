@@ -357,6 +357,13 @@ jobs:
         working-directory: ${{ runner.temp }}/bbs2gh-run
         run: |
           set -euo pipefail
+
+          if [[ -f "$PWD/repos_with_status.csv" ]]; then
+            echo "Using migration-generated repos_with_status.csv"
+            head -n 5 "$PWD/repos_with_status.csv"
+            exit 0
+          fi
+
           out_csv=$(ls -1t "$PWD"/repo_migration_output-*.csv 2>/dev/null | head -n 1 || true)
 
           if [[ -z "$out_csv" || ! -f "$out_csv" ]]; then
@@ -366,6 +373,9 @@ jobs:
 
           echo "org,teamproject,repo,github_org,github_repo,gh_repo_visibility,MigrationStatus,Migration_ID" > "$PWD/repos_with_status.csv"
 
+          # Fallback only when the migration script did not already create repos_with_status.csv.
+          # NOTE: the script removes migration-*.txt.migration_id after reading them, so this path
+          # cannot reliably recover the migration ID later.
           while IFS=',' read -r project_key project_name repo github_org github_repo gh_visibility status log_file extra; do
             [[ -z "${project_key:-}" ]] && continue
             if [[ "$project_key" == "project-key" ]]; then
@@ -386,23 +396,11 @@ jobs:
               status="Failed"
             fi
 
-            migration_id=""
-            for id_file in "$PWD"/migration-*.txt.migration_id; do
-              [[ -f "$id_file" ]] || continue
-              id_name="${id_file##*/}"
-              id_name="${id_name#migration-}"
-              id_name="${id_name%.txt.migration_id}"
-              if [[ "$id_name" == "$github_org-$github_repo-"* ]]; then
-                migration_id="$(tr -d '\r' < "$id_file" | xargs || true)"
-                break
-              fi
-            done
-
-            printf '%s,%s,%s,%s,%s,%s,%s,%s\n' \
-              "$project_key" "$project_name" "$repo" "$github_org" "$github_repo" "$gh_visibility" "$status" "$migration_id" >> "$PWD/repos_with_status.csv"
+            printf '%s,%s,%s,%s,%s,%s,%s,\n' \
+              "$project_key" "$project_name" "$repo" "$github_org" "$github_repo" "$gh_visibility" "$status" >> "$PWD/repos_with_status.csv"
           done < "$out_csv"
 
-          echo "Prepared repos_with_status.csv from $out_csv"
+          echo "Prepared fallback repos_with_status.csv from $out_csv"
           head -n 5 "$PWD/repos_with_status.csv"
 
       - name: Validate failed repository migration status
