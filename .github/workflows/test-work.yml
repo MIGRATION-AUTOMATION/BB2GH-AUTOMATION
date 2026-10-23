@@ -2,6 +2,9 @@
 name: Self-hosted Runner Test
 
 on:
+  push:
+    branches: 
+         -feature/gei-runner
   workflow_dispatch:
 
 jobs:
