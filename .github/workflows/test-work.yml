@@ -1,3 +1,4 @@
+
 name: Self-hosted Runner Test
 
 on:
@@ -5,10 +6,11 @@ on:
 
 jobs:
   test:
-    runs-on: [self-hosted, bbs-gei]
+    runs-on: bbs-gei
+
     steps:
-      - name: Confirm runner
+      - name: Verify runner
         run: |
-          echo "Runner is working"
+          echo "Self-hosted runner is working"
           hostname
-          whoami
+          uname -a
