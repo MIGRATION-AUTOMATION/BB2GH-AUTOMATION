@@ -2,4 +2,15 @@ name: Test Self-Hosted Runner
 
 on: workflow_dispatch:
 
-jobs: test-runner: runs-on: [self-hosted, Linux, X64] steps: - name: Verify runner run: | echo "Runner is working!" hostname whoami uname -a
+jobs: test-runner: runs-on: [self-hosted, Linux, X64, bbs-gei]
+
+steps:
+  - name: Verify runner
+    run: |
+      echo "Runner is working!"
+      echo "Runner hostname:"
+      hostname
+      echo "Running user:"
+      whoami
+      echo "Operating system:"
+      uname -a
