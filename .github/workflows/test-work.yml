@@ -1,19 +1,5 @@
+name: Test Self-Hosted Runner
 
-name: Self-hosted Runner Test
+on: workflow_dispatch:
 
-on:
-  push:
-    branches: 
-         -feature/gei-runner
-  workflow_dispatch:
-
-jobs:
-  test:
-    runs-on: bbs-gei
-
-    steps:
-      - name: Verify runner
-        run: |
-          echo "Self-hosted runner is working"
-          hostname
-          uname -a
+jobs: test-runner: runs-on: [self-hosted, Linux, X64] steps: - name: Verify runner run: | echo "Runner is working!" hostname whoami uname -a
