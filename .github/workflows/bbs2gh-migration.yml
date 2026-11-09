@@ -702,12 +702,12 @@ jobs:
             exit 1
           fi
 
-          echo "Files currently present in $ARCHIVE_DIR:"
-          find "$ARCHIVE_DIR" -maxdepth 2 -type f -printf '%P\n' | sort
-
-          echo
-          echo "Bitbucket export archive files:"
+          echo "Bitbucket export archive files under $ARCHIVE_DIR:"
           find "$ARCHIVE_DIR" -maxdepth 2 -type f \( -name '*.tar' -o -name '*.tar.gz' -o -name '*.tgz' -o -name '*.zip' \) -printf '%P\n' | sort
+
+          if [[ -z "$(find "$ARCHIVE_DIR" -maxdepth 2 -type f \( -name '*.tar' -o -name '*.tar.gz' -o -name '*.tgz' -o -name '*.zip' \) -printf '%P\n' | sort)" ]]; then
+            echo "No Bitbucket export archive files found under $ARCHIVE_DIR"
+          fi
           REMOTE_SCRIPT
           )
 
