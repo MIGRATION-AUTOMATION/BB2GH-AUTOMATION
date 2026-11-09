@@ -344,9 +344,21 @@ jobs:
         run: |
           set -euo pipefail
           export GH_CONFIG_DIR="$RUNNER_TEMP/gh-dr"
-          chmod +x "$GITHUB_WORKSPACE"/scripts/*.sh || true
 
-          "$GITHUB_WORKSPACE"/scripts/1_migration.sh \
+          MIGRATION_SCRIPT="$GITHUB_WORKSPACE/scripts/1_migration.sh"
+          if [[ ! -f "$MIGRATION_SCRIPT" ]]; then
+            MIGRATION_SCRIPT="$GITHUB_WORKSPACE/Post-migration-validation-552/remove-commit-count/manual-migration-dr-and-non-dr/bash/1_migration.sh"
+          fi
+          if [[ ! -f "$MIGRATION_SCRIPT" ]]; then
+            echo "::error::Migration script not found under either repo root or the legacy nested path."
+            find "$GITHUB_WORKSPACE" -path '*/1_migration.sh' -o -path '*/scripts/*.sh' | head -n 50
+            exit 1
+          fi
+
+          chmod +x "$MIGRATION_SCRIPT"
+          bash -n "$MIGRATION_SCRIPT"
+
+          "$MIGRATION_SCRIPT" \
             --csv "$GITHUB_WORKSPACE/${CSV_FILE}" \
             --max-concurrent "${{ inputs.max_concurrent }}" \
             --target-api-url "${TARGET_API_URL}"
@@ -654,7 +666,10 @@ jobs:
           : "${SSH_PRIVATE_KEY:?SSH_PRIVATE_KEY secret is not set in the selected GitHub Environment}"
 
           SSH_PORT="${BBS_SSH_PORT:-22}"
-          ARCHIVE_DIR="${BBS_SHARED_HOME%/}/export"
+          ARCHIVE_DIR="${BBS_SHARED_HOME%/}"
+          if [[ -d "$ARCHIVE_DIR/export" ]]; then
+            ARCHIVE_DIR="$ARCHIVE_DIR/export"
+          fi
 
           install -d -m 700 "$HOME/.ssh"
           KEY_FILE="$RUNNER_TEMP/bbs-archive-cleanup-key"
@@ -672,7 +687,7 @@ jobs:
 
           # Read-only listing: no files are deleted or modified.
           printf -v REMOTE_ARCHIVE_DIR '%q' "$ARCHIVE_DIR"
-          ssh -i "$KEY_FILE" \
+          ARCHIVE_LISTING=$(ssh -i "$KEY_FILE" \
             -p "$SSH_PORT" \
             -o BatchMode=yes \
             -o IdentitiesOnly=yes \
@@ -688,12 +703,22 @@ jobs:
           fi
 
           echo "Files currently present in $ARCHIVE_DIR:"
-          find "$ARCHIVE_DIR" -maxdepth 1 -type f -printf '%f\n' | sort
+          find "$ARCHIVE_DIR" -maxdepth 2 -type f -printf '%P\n' | sort
 
           echo
-          echo "Bitbucket export TAR files:"
-          find "$ARCHIVE_DIR" -maxdepth 1 -type f -name '*.tar' -printf '%f\n' | sort
+          echo "Bitbucket export archive files:"
+          find "$ARCHIVE_DIR" -maxdepth 2 -type f \( -name '*.tar' -o -name '*.tar.gz' -o -name '*.tgz' -o -name '*.zip' \) -printf '%P\n' | sort
           REMOTE_SCRIPT
+          )
+
+          echo "$ARCHIVE_LISTING"
+          {
+            echo "## Bitbucket export archive listing"
+            echo
+            echo "Remote archive directory: ${ARCHIVE_DIR}"
+            echo
+            printf '%s\n' "$ARCHIVE_LISTING"
+          } >> "$GITHUB_STEP_SUMMARY"
 
           rm -f "$KEY_FILE"
           echo "Bitbucket export archive listing completed. No files were deleted."
