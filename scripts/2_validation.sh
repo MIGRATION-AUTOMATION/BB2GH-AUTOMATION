@@ -221,6 +221,69 @@ get_bbs_latest_sha() {
   printf '%s' "$(echo "$resp" | jq -r '.values[0].id // empty')"
 }
 
+to_epoch_seconds() {
+  local value="${1:-}"
+  if [[ -z "$value" ]]; then
+    printf '0'
+    return 0
+  fi
+
+  if [[ "$value" =~ ^[0-9]+$ ]]; then
+    if (( ${#value} > 10 )); then
+      printf '%s' "$(( value / 1000 ))"
+    else
+      printf '%s' "$value"
+    fi
+    return 0
+  fi
+
+  python3 - "$value" <<'PY'
+import sys
+from datetime import datetime
+value = sys.argv[1].strip()
+if not value:
+    print(0)
+    raise SystemExit
+candidates = []
+if value.endswith('Z'):
+    candidates.append(value[:-1] + '+00:00')
+else:
+    candidates.append(value)
+if value.endswith(' UTC'):
+    candidates.append(value.replace(' UTC', '+00:00'))
+for candidate in candidates:
+    try:
+        dt = datetime.fromisoformat(candidate)
+        print(int(dt.timestamp()))
+        raise SystemExit
+    except Exception:
+        pass
+try:
+    dt = datetime.strptime(value, '%Y-%m-%dT%H:%M:%S.%fZ')
+    print(int(dt.replace(tzinfo=None).timestamp()))
+    raise SystemExit
+except Exception:
+    pass
+try:
+    dt = datetime.strptime(value, '%Y-%m-%dT%H:%M:%SZ')
+    print(int(dt.replace(tzinfo=None).timestamp()))
+    raise SystemExit
+except Exception:
+    pass
+print(0)
+PY
+}
+
+get_bbs_branch_last_commit_ts() {
+  local projectKey="$1" repoSlug="$2" branch="$3"
+  local encProjectKey encRepoSlug encBranch
+  encProjectKey="$(urlencode_py "$projectKey")"; encRepoSlug="$(urlencode_py "$repoSlug")"; encBranch="$(urlencode_py "$branch")"
+  local resp ts
+  resp="$(curl_json "${BASE_URL}/rest/api/1.0/projects/${encProjectKey}/repos/${encRepoSlug}/commits?until=${encBranch}&limit=1")"
+  ts="$(echo "$resp" | jq -r '.values[0].authorTimestamp // .values[0].committerTimestamp // empty' 2>/dev/null || true)"
+  to_epoch_seconds "$ts"
+}
+
 # ---- GitHub helpers -----------------------------------------------------------
 gh_repo_exists() { gh api -X GET "/repos/$1/$2" >/dev/null 2>&1; }
 
@@ -232,6 +295,15 @@ get_gh_latest_sha() {
   local org="$1" repo="$2" branch="$3"
   local encBranch; encBranch="$(urlencode_py "$branch")"
   gh api "/repos/${org}/${repo}/commits?sha=${encBranch}&per_page=1" --jq '.[0].sha // empty' 2>/dev/null || true
+}
+
+get_gh_branch_last_commit_ts() {
+  local org="$1" repo="$2" branch="$3"
+  local encBranch dateValue isoTs
+  encBranch="$(urlencode_py "$branch")"
+  dateValue="$(gh api "/repos/${org}/${repo}/commits?sha=${encBranch}&per_page=1" --jq '.[0].commit.author.date // .[0].commit.committer.date // empty' 2>/dev/null || true)"
+  isoTs="${dateValue:-}"
+  to_epoch_seconds "$isoTs"
 }
 
 status_marker() { # $1: ok|true|false
@@ -368,7 +440,7 @@ while IFS= read -r row || [[ -n "$row" ]]; do
     echo "Branch '${defaultBranchBbs:-${defaultBranchGh:-unknown}}': BBS SHA=${shaBbs:-N/A} | GitHub SHA=${shaGh:-N/A} | $(status_marker "$shaMatch")" | tee -a "$LOG_FILE"
 
     declare -A seen=()
-    additionalChecked=0
+    declare -a recentBranches=()
     for b in "${bbsBranches[@]}" "${ghBranches[@]}"; do
       [[ -z "$b" ]] && continue
       [[ "$b" == "$defaultBranchBbs" || "$b" == "$defaultBranchGh" ]] && continue
@@ -376,23 +448,39 @@ while IFS= read -r row || [[ -n "$row" ]]; do
         continue
       fi
       seen["$b"]=1
-      if (( additionalChecked >= 9 )); then
-        break
-      fi
 
-      bbsBranchSha="$(get_bbs_latest_sha "$bbsProjectKey" "$bbsRepoSlug" "$b" 2>/dev/null || true)"
-      ghBranchSha="$(get_gh_latest_sha "$ghOrg" "$ghRepo" "$b" 2>/dev/null || true)"
-      branchShaMatch="false"
-      if [[ -n "$bbsBranchSha" && -n "$ghBranchSha" && "$bbsBranchSha" == "$ghBranchSha" ]]; then
-        branchShaMatch="true"
-      fi
-      if [[ "$branchShaMatch" != "true" ]]; then
-        shaMatch="false"
-      fi
-
-      echo "Branch '$b': BBS SHA=${bbsBranchSha:-N/A} | GitHub SHA=${ghBranchSha:-N/A} | $(status_marker "$branchShaMatch")" | tee -a "$LOG_FILE"
-      additionalChecked=$((additionalChecked + 1))
+      bbsTs="$(get_bbs_branch_last_commit_ts "$bbsProjectKey" "$bbsRepoSlug" "$b" 2>/dev/null || echo 0)"
+      ghTs="$(get_gh_branch_last_commit_ts "$ghOrg" "$ghRepo" "$b" 2>/dev/null || echo 0)"
+      newestTs=$(( bbsTs > ghTs ? bbsTs : ghTs ))
+      recentBranches+=("${b}|${newestTs}")
     done
+
+    if ((${#recentBranches[@]} > 0)); then
+      mapfile -t latestBranches < <(printf '%s\n' "${recentBranches[@]}" | sort -t'|' -k2,2nr | head -n 10)
+      echo "ℹ️ Selected latest 10 non-default branches by most recent commit timestamp:" | tee -a "$LOG_FILE"
+      for branchEntry in "${latestBranches[@]}"; do
+        branchName="${branchEntry%%|*}"
+        branchTs="${branchEntry##*|}"
+        echo "  - ${branchName} (timestamp=${branchTs})" | tee -a "$LOG_FILE"
+      done
+
+      for branchEntry in "${latestBranches[@]}"; do
+        branchName="${branchEntry%%|*}"
+        bbsBranchSha="$(get_bbs_latest_sha "$bbsProjectKey" "$bbsRepoSlug" "$branchName" 2>/dev/null || true)"
+        ghBranchSha="$(get_gh_latest_sha "$ghOrg" "$ghRepo" "$branchName" 2>/dev/null || true)"
+        branchShaMatch="false"
+        if [[ -n "$bbsBranchSha" && -n "$ghBranchSha" && "$bbsBranchSha" == "$ghBranchSha" ]]; then
+          branchShaMatch="true"
+        fi
+        if [[ "$branchShaMatch" != "true" ]]; then
+          shaMatch="false"
+        fi
+
+        echo "Branch '$branchName': BBS SHA=${bbsBranchSha:-N/A} | GitHub SHA=${ghBranchSha:-N/A} | $(status_marker "$branchShaMatch")" | tee -a "$LOG_FILE"
+      done
+    else
+      echo "ℹ️ No non-default branches available for recent-branch validation." | tee -a "$LOG_FILE"
+    fi
   else
     notes="repo not found or no access"
   fi
