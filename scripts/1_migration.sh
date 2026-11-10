@@ -32,6 +32,8 @@
 # CLI:
 # ./1_migration.sh --csv repos.csv --max-concurrent 3 --output output.csv
 # Optional: VERBOSE=1 for extra logs
+# Optional: DELETE_BBS_ARCHIVE_AFTER_MIGRATION=true (default) deletes each
+#   successful repo export archive from BBS_ARCHIVE_DOWNLOAD_HOST over SSH.
 # ------------------------------------------------------------------------------
 set -euo pipefail
 
@@ -95,6 +97,12 @@ if [[ -z "${OUTPUT_PATH}" ]]; then
   OUTPUT_CSV_PATH="repo_migration_output-${timestamp}.csv"
 else
   OUTPUT_CSV_PATH="${OUTPUT_PATH}"
+fi
+
+# Excel-compatible archive inventory (CSV). Excel can open this file directly.
+ARCHIVE_MANIFEST_PATH="${ARCHIVE_MANIFEST_PATH:-bitbucket_archive_manifest.csv}"
+if [[ ! -f "${ARCHIVE_MANIFEST_PATH}" ]]; then
+  printf '"Project_Key","Bitbucket_Repo","GitHub_Org","GitHub_Repo","Archive_File","Archive_Path","Export_ID","Migration_Result","Recorded_At"\n' > "${ARCHIVE_MANIFEST_PATH}"
 fi
 
 if ! command -v gh >/dev/null 2>&1; then
@@ -342,6 +350,115 @@ append_status_row() {
   printf '"%s","%s","%s","%s","%s","%s","%s","%s"\n' \
     "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" >> "${OUTPUT_CSV_PATH}"
 }
+
+csv_escape() {
+  local value="${1//\"/\"\"}"
+  printf '"%s"' "$value"
+}
+
+get_bbs_archive_path_from_log() {
+  # Resolve the one archive created by this GEI run. Prefer an absolute path
+  # printed by GEI; otherwise derive it from the export ID and BBS_SHARED_HOME.
+  local log_file="$1" archive_path export_id archive_file shared_home
+
+  archive_path="$(grep -Eo '/[^[:space:]"'"'"']*/Bitbucket_export_[0-9]+\.tar' "$log_file" 2>/dev/null | tail -n 1 || true)"
+  if [[ -n "$archive_path" && "$archive_path" == /* ]]; then
+    printf '%s\n' "$archive_path"
+    return 0
+  fi
+
+  export_id="$(grep -Eo 'Export started\. Export ID: [0-9]+' "$log_file" 2>/dev/null | head -n 1 | grep -Eo '[0-9]+$' || true)"
+  if [[ -z "$export_id" ]]; then
+    export_id="$(grep -Eo 'Bitbucket_export_[0-9]+\.tar' "$log_file" 2>/dev/null | tail -n 1 | sed -E 's/^Bitbucket_export_([0-9]+)\.tar$/\1/' || true)"
+  fi
+
+  shared_home="${BBS_SHARED_HOME:-}"
+  if [[ -n "$export_id" && -n "$shared_home" && "$shared_home" == /* ]]; then
+    archive_file="Bitbucket_export_${export_id}.tar"
+    printf '%s/data/migration/export/%s\n' "${shared_home%/}" "$archive_file"
+    return 0
+  fi
+  return 1
+}
+
+delete_bbs_archive_after_success() {
+  # args: log_file resolved_ssh_key
+  local log_file="$1" key_path="$2"
+  local archive_path quoted_path ssh_port
+
+  case "${DELETE_BBS_ARCHIVE_AFTER_MIGRATION:-true}" in
+    [Nn]|[Nn][Oo]|[Ff]|[Ff][Aa][Ll][Ss][Ee]|0)
+      printf '[%s] [INFO] Archive cleanup disabled (DELETE_BBS_ARCHIVE_AFTER_MIGRATION=%s).\n' "$(date)" "${DELETE_BBS_ARCHIVE_AFTER_MIGRATION:-true}"
+      return 0
+      ;;
+  esac
+
+  if [[ -z "${BBS_ARCHIVE_DOWNLOAD_HOST:-}" ]]; then
+    printf '[%s] [WARNING] BBS_ARCHIVE_DOWNLOAD_HOST is not set; cannot delete the Bitbucket export archive.\n' "$(date)"
+    return 0
+  fi
+
+  if ! archive_path="$(get_bbs_archive_path_from_log "$log_file")"; then
+    printf '[%s] [WARNING] Could not resolve this migration export archive. Set BBS_SHARED_HOME or ensure GEI logs its archive path; archive retained.\n' "$(date)"
+    return 0
+  fi
+
+  # Restrict deletion to the expected GEI archive filename and an absolute path.
+  if [[ "$archive_path" != /* || ! "${archive_path##*/}" =~ ^Bitbucket_export_[0-9]+\.tar$ ]]; then
+    printf '[%s] [WARNING] Resolved archive path is not a valid absolute GEI archive path; archive retained.\n' "$(date)"
+    return 0
+  fi
+
+  # Bash %q safely quotes the remote path for the remote shell.
+  printf -v quoted_path '%q' "$archive_path"
+  ssh_port="${BBS_SSH_PORT:-22}"
+  local -a ssh_args=(-i "$key_path" -p "$ssh_port" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20)
+
+  printf '[%s] [INFO] Removing successful migration archive %s from %s\n' "$(date)" "${archive_path##*/}" "${BBS_ARCHIVE_DOWNLOAD_HOST}"
+  if ssh "${ssh_args[@]}" "${SSH_USER}@${BBS_ARCHIVE_DOWNLOAD_HOST}" "rm -f -- ${quoted_path}"; then
+    printf '[%s] [SUCCESS] Deleted Bitbucket export archive: %s\n' "$(date)" "$archive_path"
+  else
+    printf '[%s] [WARNING] Could not delete archive %s over SSH. Migration remains successful; archive retained if remote deletion failed.\n' "$(date)" "$archive_path"
+  fi
+  return 0
+}
+
+record_archive_manifest() {
+  # args: projectKey repo github_org github_repo log_file migration_result
+  local project_key="$1" repo="$2" github_org="$3" github_repo="$4"
+  local log_file="$5" migration_result="$6"
+  local archive_path archive_file export_id recorded_at
+
+  # Record the exact archive path; derive it from the Export ID when GEI
+  # prints only the ID rather than the complete path.
+  archive_path="$(get_bbs_archive_path_from_log "$log_file" || true)"
+  if [[ -z "$archive_path" ]]; then
+    printf '[%s] [WARNING] Could not resolve Bitbucket export archive path from GEI output; not added to manifest.\n' "$(date)"
+    return 0
+  fi
+
+  archive_file="${archive_path##*/}"
+  export_id="$(printf '%s' "$archive_file" | sed -E 's/^Bitbucket_export_([0-9]+)\.tar$/\1/')"
+  recorded_at="$(date -Is)"
+
+  # flock prevents parallel migration jobs from interleaving manifest rows.
+  (
+    flock -x 9
+    {
+      csv_escape "$project_key"; printf ','
+      csv_escape "$repo"; printf ','
+      csv_escape "$github_org"; printf ','
+      csv_escape "$github_repo"; printf ','
+      csv_escape "$archive_file"; printf ','
+      csv_escape "$archive_path"; printf ','
+      csv_escape "$export_id"; printf ','
+      csv_escape "$migration_result"; printf ','
+      csv_escape "$recorded_at"; printf '\n'
+    } >> "${ARCHIVE_MANIFEST_PATH}"
+  ) 9>>"${ARCHIVE_MANIFEST_PATH}.lock"
+
+  printf '[%s] [INFO] Recorded archive %s in %s\n' "$(date)" "$archive_file" "${ARCHIVE_MANIFEST_PATH}"
+}
 update_repo_status_in_csv() {
   # Update by (github_org, github_repo) match
   local target_org="$1" target_repo="$2" new_status="$3" log_file="$4"
@@ -432,7 +549,8 @@ migrate_repository() {
       "${SSH_USER}" "${resolvedKey}" "${TARGET_API_URL}" "${gh_repo_visibility}"
 
     # Run migration: append output ONLY to log file (no tee to stdout)
-    gh bbs2gh migrate-repo \
+    local cli_rc=0
+    if gh bbs2gh migrate-repo \
       --bbs-server-url "${BBS_BASE_URL}" \
       --bbs-project "${projectKey}" \
       --bbs-repo "${bbsRepoSlug}" \
@@ -445,7 +563,20 @@ migrate_repository() {
       --ssh-user "${SSH_USER}" \
       --ssh-private-key "${resolvedKey}" \
       --target-api-url "${TARGET_API_URL}" \
-      --target-repo-visibility "${gh_repo_visibility}"
+      --target-repo-visibility "${gh_repo_visibility}"; then
+      cli_rc=0
+    else
+      cli_rc=$?
+    fi
+
+    # Record the archive even if the import/migration subsequently fails.
+    local migration_result="FAILED"
+    [[ "$cli_rc" -eq 0 ]] && migration_result="GEI_EXIT_0"
+    record_archive_manifest "${projectKey}" "${bbsRepoSlug}" "${github_org}" "${github_repo}" "${log_file}" "${migration_result}"
+    if [[ "$cli_rc" -ne 0 ]]; then
+      printf '[%s] [FAILED] gh bbs2gh migrate-repo exited with code %s\n' "$(date)" "$cli_rc"
+      return 1
+    fi
 
     # Assess log content
     if grep -q "No operation will be performed" "${log_file}"; then
@@ -456,6 +587,10 @@ migrate_repository() {
       printf '[%s] [FAILED] Migration did not reach SUCCEEDED state\n' "$(date)"
       return 1
     fi
+
+    # Delete this repository's export archive only after GEI explicitly reports
+    # State: SUCCEEDED. Cleanup failure is a warning and does not fail migration.
+    delete_bbs_archive_after_success "${log_file}" "${resolvedKey}"
 
     printf '[%s] [SUCCESS] Migration: %s/%s -> %s/%s\n' \
       "$(date)" "${projectKey}" "${bbsRepoSlug}" "${github_org}" "${github_repo}"
@@ -703,6 +838,7 @@ if (( ${#SKIPPED_LARGE[@]} > 0 )); then
   echo "[INFO] Skipping ${#SKIPPED_LARGE[@]} repositories flagged with large files (deferred for Git LFS migration)."
 fi
 echo "[INFO] Initialized migration status output: ${OUTPUT_CSV_PATH}"
+echo "[INFO] Bitbucket archive inventory: ${ARCHIVE_MANIFEST_PATH}"
 
 ############################################
 # Status bar (width stabilization)
