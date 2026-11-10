@@ -30,7 +30,17 @@ done
 
 FAIL_ON_VALIDATION_FAILURES="${FAIL_ON_VALIDATION_FAILURES:-false}"
 
-LOG_FILE="validation-log-$(date +'%Y%m%d').txt"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null || printf '%s' "$SCRIPT_DIR")"
+OUTPUT_DIR="${GITHUB_WORKSPACE:-$REPO_ROOT}"
+mkdir -p "$OUTPUT_DIR"
+
+LOG_FILE="${OUTPUT_DIR}/validation-log-$(date +'%Y%m%d').txt"
+SUMMARY_CSV_PATH="${OUTPUT_DIR}/validation-summary.csv"
+SUMMARY_MD_PATH="${OUTPUT_DIR}/validation_summary_$(date +%Y%m%d).md"
+: > "$LOG_FILE"
+echo "github_org,github_repo,bbs_project_key,bbs_repo,branch_count_bbs,branch_count_gh,branch_count_match,default_branch_bbs,default_branch_gh,sha_bbs,sha_gh,sha_match,notes" > "$SUMMARY_CSV_PATH"
+: > "$SUMMARY_MD_PATH"
 
 C_GREEN='\033[0;32m'; C_YELLOW='\033[1;33m'; C_BLUE='\033[0;34m'; C_RED='\033[0;31m'; C_NC='\033[0m'
 log_info()    { echo -e "${C_BLUE}[INFO]${C_NC} $1"      | tee -a "$LOG_FILE"; }
@@ -38,26 +48,26 @@ log_success() { echo -e "${C_GREEN}[OK]${C_NC} $1"       | tee -a "$LOG_FILE"; }
 log_warning() { echo -e "${C_YELLOW}[WARNING]${C_NC} $1" | tee -a "$LOG_FILE"; }
 log_error()   { echo -e "${C_RED}[ERROR]${C_NC} $1"      | tee -a "$LOG_FILE" >&2; }
 
-ensure_tooling() {
-  if ! command -v gh >/dev/null 2>&1; then
-    log_error "GitHub CLI (gh) is not installed. See https://cli.github.com/"
-    exit 1
-  fi
-  log_info "gh version: $(gh --version | head -n 1)"
-}
+# ensure_tooling() {
+#   if ! command -v gh >/dev/null 2>&1; then
+#     log_error "GitHub CLI (gh) is not installed. See https://cli.github.com/"
+#     exit 1
+#   fi
+#   log_info "gh version: $(gh --version | head -n 1)"
+# }
 
-ensure_auth() {
-  if [[ -n "${GH_PAT:-}" && -z "${GH_TOKEN:-}" ]]; then
-    export GH_TOKEN="$GH_PAT"
-  fi
-  if ! gh auth status >/dev/null 2>&1; then
-    log_error "GitHub CLI not authenticated. Run: gh auth login (or set GH_TOKEN/GH_PAT)."
-    exit 1
-  fi
-}
+# ensure_auth() {
+#   if [[ -n "${GH_PAT:-}" && -z "${GH_TOKEN:-}" ]]; then
+#     export GH_TOKEN="$GH_PAT"
+#   fi
+#   if ! gh auth status >/dev/null 2>&1; then
+#     log_error "GitHub CLI not authenticated. Run: gh auth login (or set GH_TOKEN/GH_PAT)."
+#     exit 1
+#   fi
+# }
 
-ensure_tooling
-ensure_auth
+# ensure_tooling
+# ensure_auth
 
 if [[ -z "$BBS_BASE_URL" ]]; then
   log_error "BBS_BASE_URL is required (pass -b or export BBS_BASE_URL)."
@@ -211,6 +221,84 @@ get_bbs_latest_sha() {
   printf '%s' "$(echo "$resp" | jq -r '.values[0].id // empty')"
 }
 
+to_epoch_seconds() {
+  local value="${1:-}"
+  if [[ -z "$value" ]]; then
+    printf '0'
+    return 0
+  fi
+
+  if [[ "$value" =~ ^[0-9]+$ ]]; then
+    if (( ${#value} > 10 )); then
+      printf '%s' "$(( value / 1000 ))"
+    else
+      printf '%s' "$value"
+    fi
+    return 0
+  fi
+
+  python3 - "$value" <<'PY'
+import sys
+from datetime import datetime
+value = sys.argv[1].strip()
+if not value:
+    print(0)
+    raise SystemExit
+candidates = []
+if value.endswith('Z'):
+    candidates.append(value[:-1] + '+00:00')
+else:
+    candidates.append(value)
+if value.endswith(' UTC'):
+    candidates.append(value.replace(' UTC', '+00:00'))
+for candidate in candidates:
+    try:
+        dt = datetime.fromisoformat(candidate)
+        print(int(dt.timestamp()))
+        raise SystemExit
+    except Exception:
+        pass
+try:
+    dt = datetime.strptime(value, '%Y-%m-%dT%H:%M:%S.%fZ')
+    print(int(dt.replace(tzinfo=None).timestamp()))
+    raise SystemExit
+except Exception:
+    pass
+try:
+    dt = datetime.strptime(value, '%Y-%m-%dT%H:%M:%SZ')
+    print(int(dt.replace(tzinfo=None).timestamp()))
+    raise SystemExit
+except Exception:
+    pass
+print(0)
+PY
+}
+
+epoch_to_iso8601() {
+  local epoch="${1:-0}"
+  python3 - "$epoch" <<'PY'
+import sys
+from datetime import datetime, timezone
+value = sys.argv[1].strip()
+try:
+    epoch = int(value)
+except ValueError:
+    print('1970-01-01T00:00:00Z')
+    raise SystemExit
+print(datetime.fromtimestamp(epoch, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))
+PY
+}
+
+get_bbs_branch_last_commit_ts() {
+  local projectKey="$1" repoSlug="$2" branch="$3"
+  local encProjectKey encRepoSlug encBranch
+  encProjectKey="$(urlencode_py "$projectKey")"; encRepoSlug="$(urlencode_py "$repoSlug")"; encBranch="$(urlencode_py "$branch")"
+  local resp ts
+  resp="$(curl_json "${BASE_URL}/rest/api/1.0/projects/${encProjectKey}/repos/${encRepoSlug}/commits?until=${encBranch}&limit=1")"
+  ts="$(echo "$resp" | jq -r '.values[0].authorTimestamp // .values[0].committerTimestamp // empty' 2>/dev/null || true)"
+  to_epoch_seconds "$ts"
+}
+
 # ---- GitHub helpers -----------------------------------------------------------
 gh_repo_exists() { gh api -X GET "/repos/$1/$2" >/dev/null 2>&1; }
 
@@ -222,6 +310,15 @@ get_gh_latest_sha() {
   local org="$1" repo="$2" branch="$3"
   local encBranch; encBranch="$(urlencode_py "$branch")"
   gh api "/repos/${org}/${repo}/commits?sha=${encBranch}&per_page=1" --jq '.[0].sha // empty' 2>/dev/null || true
+}
+
+get_gh_branch_last_commit_ts() {
+  local org="$1" repo="$2" branch="$3"
+  local encBranch dateValue isoTs
+  encBranch="$(urlencode_py "$branch")"
+  dateValue="$(gh api "/repos/${org}/${repo}/commits?sha=${encBranch}&per_page=1" --jq '.[0].commit.author.date // .[0].commit.committer.date // empty' 2>/dev/null || true)"
+  isoTs="${dateValue:-}"
+  to_epoch_seconds "$isoTs"
 }
 
 status_marker() { # $1: ok|true|false
@@ -245,7 +342,7 @@ for col in project-key repo github_org github_repo; do
   echo "$header" | grep -q "$col" || { echo "Missing required column: ${col}" >&2; exit 1; }
 done
 
-summary_csv="validation-summary.csv"
+summary_csv="$SUMMARY_CSV_PATH"
 echo "github_org,github_repo,bbs_project_key,bbs_repo,branch_count_bbs,branch_count_gh,branch_count_match,default_branch_bbs,default_branch_gh,sha_bbs,sha_gh,sha_match,notes" > "$summary_csv"
 
 echo "==> Starting validation..."
@@ -358,7 +455,7 @@ while IFS= read -r row || [[ -n "$row" ]]; do
     echo "Branch '${defaultBranchBbs:-${defaultBranchGh:-unknown}}': BBS SHA=${shaBbs:-N/A} | GitHub SHA=${shaGh:-N/A} | $(status_marker "$shaMatch")" | tee -a "$LOG_FILE"
 
     declare -A seen=()
-    additionalChecked=0
+    declare -a recentBranches=()
     for b in "${bbsBranches[@]}" "${ghBranches[@]}"; do
       [[ -z "$b" ]] && continue
       [[ "$b" == "$defaultBranchBbs" || "$b" == "$defaultBranchGh" ]] && continue
@@ -366,23 +463,40 @@ while IFS= read -r row || [[ -n "$row" ]]; do
         continue
       fi
       seen["$b"]=1
-      if (( additionalChecked >= 9 )); then
-        break
-      fi
 
-      bbsBranchSha="$(get_bbs_latest_sha "$bbsProjectKey" "$bbsRepoSlug" "$b" 2>/dev/null || true)"
-      ghBranchSha="$(get_gh_latest_sha "$ghOrg" "$ghRepo" "$b" 2>/dev/null || true)"
-      branchShaMatch="false"
-      if [[ -n "$bbsBranchSha" && -n "$ghBranchSha" && "$bbsBranchSha" == "$ghBranchSha" ]]; then
-        branchShaMatch="true"
-      fi
-      if [[ "$branchShaMatch" != "true" ]]; then
-        shaMatch="false"
-      fi
-
-      echo "Branch '$b': BBS SHA=${bbsBranchSha:-N/A} | GitHub SHA=${ghBranchSha:-N/A} | $(status_marker "$branchShaMatch")" | tee -a "$LOG_FILE"
-      additionalChecked=$((additionalChecked + 1))
+      bbsTs="$(get_bbs_branch_last_commit_ts "$bbsProjectKey" "$bbsRepoSlug" "$b" 2>/dev/null || echo 0)"
+      ghTs="$(get_gh_branch_last_commit_ts "$ghOrg" "$ghRepo" "$b" 2>/dev/null || echo 0)"
+      newestTs=$(( bbsTs > ghTs ? bbsTs : ghTs ))
+      recentBranches+=("${b}|${newestTs}")
     done
+
+    if ((${#recentBranches[@]} > 0)); then
+      mapfile -t latestBranches < <(printf '%s\n' "${recentBranches[@]}" | sort -t'|' -k2,2nr | head -n 10)
+      echo "ℹ️ Selected latest 10 non-default branches by most recent commit timestamp:" | tee -a "$LOG_FILE"
+      for branchEntry in "${latestBranches[@]}"; do
+        branchName="${branchEntry%%|*}"
+        branchTs="${branchEntry##*|}"
+        branchDate="$(epoch_to_iso8601 "$branchTs")"
+        echo "  - ${branchName} (date=${branchDate})" | tee -a "$LOG_FILE"
+      done
+
+      for branchEntry in "${latestBranches[@]}"; do
+        branchName="${branchEntry%%|*}"
+        bbsBranchSha="$(get_bbs_latest_sha "$bbsProjectKey" "$bbsRepoSlug" "$branchName" 2>/dev/null || true)"
+        ghBranchSha="$(get_gh_latest_sha "$ghOrg" "$ghRepo" "$branchName" 2>/dev/null || true)"
+        branchShaMatch="false"
+        if [[ -n "$bbsBranchSha" && -n "$ghBranchSha" && "$bbsBranchSha" == "$ghBranchSha" ]]; then
+          branchShaMatch="true"
+        fi
+        if [[ "$branchShaMatch" != "true" ]]; then
+          shaMatch="false"
+        fi
+
+        echo "Branch '$branchName': BBS SHA=${bbsBranchSha:-N/A} | GitHub SHA=${ghBranchSha:-N/A} | $(status_marker "$branchShaMatch")" | tee -a "$LOG_FILE"
+      done
+    else
+      echo "ℹ️ No non-default branches available for recent-branch validation." | tee -a "$LOG_FILE"
+    fi
   else
     notes="repo not found or no access"
   fi
@@ -401,7 +515,7 @@ done < <(tail -n +2 "$CSV_PATH")
 echo "[$(date)] All validations from CSV completed" | tee -a "$LOG_FILE"
 
 # Markdown table
-md="validation_summary_$(date +%Y%m%d).md"
+md="$SUMMARY_MD_PATH"
 {
   echo "| GitHub Repo | BBS Repo | Branch Count (BBS/GH) | Branch Count Match | Latest SHA Match | Notes |"
   echo "|---|---|---:|---|---|---|"
@@ -419,7 +533,7 @@ md="validation_summary_$(date +%Y%m%d).md"
   done < <(tail -n +2 "$summary_csv")
 } > "$md"
 echo "=======================Summary==========================="
-cat ${md}
+cat "${md}"
 echo "======================Completed==========================="
 
 total_validated=$(awk -F',' 'NR>1{c++} END{print c+0}' "$summary_csv")
