@@ -336,10 +336,10 @@ jobs:
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
           TARGET_API_URL: ${{ env.TARGET_API_URL }}
           AZURE_STORAGE_CONNECTION_STRING: ${{ secrets.AZURE_STORAGE_CONNECTION_STRING }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          AWS_BUCKET_NAME: ${{ secrets.AWS_BUCKET_NAME }}
-          AWS_REGION: ${{ secrets.AWS_REGION }}
+          # AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          # AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          # AWS_BUCKET_NAME: ${{ secrets.AWS_BUCKET_NAME }}
+          # AWS_REGION: ${{ secrets.AWS_REGION }}
           LARGE_FILE_REPOS_CSV: ${{ env.LARGE_FILE_REPOS_CSV }}
         run: |
           set -euo pipefail
@@ -589,8 +589,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          md=$(ls -1t "${{ runner.temp }}/bbs2gh-validate"/validation-summary-*.md 2>/dev/null | head -n 1 || true)
-          csv=$(ls -1t "${{ runner.temp }}/bbs2gh-validate"/validation-summary-*.csv 2>/dev/null | head -n 1 || true)
+          csv=$(ls -1t "$GITHUB_WORKSPACE"/validation-summary.csv 2>/dev/null | head -n 1 || true)
+          md=$(ls -1t "$GITHUB_WORKSPACE"/validation_summary_*.md 2>/dev/null | head -n 1 || true)
 
           {
             echo "**🔍 Validation Summary**"
@@ -599,7 +599,7 @@ jobs:
               echo "⚠️ No validation summary CSV found."
             else
               total=$(awk -F',' 'NR>1 {c++} END{print c+0}' "$csv")
-              passed=$(awk -F',' 'NR>1 && $7=="true" && $8=="true" {c++} END{print c+0}' "$csv")
+              passed=$(awk -F',' 'NR>1 && $7=="true" && $12=="true" {c++} END{print c+0}' "$csv")
               failed=$(( total - passed ))
               echo "- **Total repos validated**: $total"
               echo "- **Fully matching**: ✅ $passed"
@@ -619,8 +619,8 @@ jobs:
         with:
           name: validation-results-${{ github.run_id }}
           path: |
-            ${{ runner.temp }}/bbs2gh-validate/validation-log-*.txt
-            ${{ runner.temp }}/bbs2gh-validate/validation-summary-*.csv
-            ${{ runner.temp }}/bbs2gh-validate/validation-summary-*.md
+            ${{ github.workspace }}/validation-log-*.txt
+            ${{ github.workspace }}/validation-summary.csv
+            ${{ github.workspace }}/validation_summary_*.md
           retention-days: 30
           if-no-files-found: warn
