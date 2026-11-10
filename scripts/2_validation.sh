@@ -274,6 +274,21 @@ print(0)
 PY
 }
 
+epoch_to_iso8601() {
+  local epoch="${1:-0}"
+  python3 - "$epoch" <<'PY'
+import sys
+from datetime import datetime, timezone
+value = sys.argv[1].strip()
+try:
+    epoch = int(value)
+except ValueError:
+    print('1970-01-01T00:00:00Z')
+    raise SystemExit
+print(datetime.fromtimestamp(epoch, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))
+PY
+}
+
 get_bbs_branch_last_commit_ts() {
   local projectKey="$1" repoSlug="$2" branch="$3"
   local encProjectKey encRepoSlug encBranch
@@ -461,7 +476,8 @@ while IFS= read -r row || [[ -n "$row" ]]; do
       for branchEntry in "${latestBranches[@]}"; do
         branchName="${branchEntry%%|*}"
         branchTs="${branchEntry##*|}"
-        echo "  - ${branchName} (timestamp=${branchTs})" | tee -a "$LOG_FILE"
+        branchDate="$(epoch_to_iso8601 "$branchTs")"
+        echo "  - ${branchName} (date=${branchDate})" | tee -a "$LOG_FILE"
       done
 
       for branchEntry in "${latestBranches[@]}"; do
