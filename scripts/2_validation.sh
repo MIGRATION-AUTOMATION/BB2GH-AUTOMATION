@@ -39,7 +39,7 @@ LOG_FILE="${OUTPUT_DIR}/validation-log-$(date +'%Y%m%d').txt"
 SUMMARY_CSV_PATH="${OUTPUT_DIR}/validation-summary.csv"
 SUMMARY_MD_PATH="${OUTPUT_DIR}/validation_summary_$(date +%Y%m%d).md"
 : > "$LOG_FILE"
-echo "github_org,github_repo,bbs_project_key,bbs_repo,branch_count_bbs,branch_count_gh,branch_count_match,default_branch_bbs,default_branch_gh,sha_bbs,sha_gh,sha_match,notes" > "$SUMMARY_CSV_PATH"
+echo "github_org,github_repo,bbs_project_key,bbs_repo,branch_count_bbs,branch_count_gh,branch_count_match,default_branch_bbs,default_branch_gh,sha_bbs,sha_gh,sha_match,notes,pipeline_dispatch_status" > "$SUMMARY_CSV_PATH"
 : > "$SUMMARY_MD_PATH"
 
 C_GREEN='\033[0;32m'; C_YELLOW='\033[1;33m'; C_BLUE='\033[0;34m'; C_RED='\033[0;31m'; C_NC='\033[0m'
@@ -343,7 +343,7 @@ for col in project-key repo github_org github_repo; do
 done
 
 summary_csv="$SUMMARY_CSV_PATH"
-echo "github_org,github_repo,bbs_project_key,bbs_repo,branch_count_bbs,branch_count_gh,branch_count_match,default_branch_bbs,default_branch_gh,sha_bbs,sha_gh,sha_match,notes" > "$summary_csv"
+echo "github_org,github_repo,bbs_project_key,bbs_repo,branch_count_bbs,branch_count_gh,branch_count_match,default_branch_bbs,default_branch_gh,sha_bbs,sha_gh,sha_match,notes,pipeline_dispatch_status" > "$summary_csv"
 
 echo "==> Starting validation..."
 
@@ -507,9 +507,45 @@ while IFS= read -r row || [[ -n "$row" ]]; do
     notes="no branches on GH"
   fi
 
-  echo "✅ Validation completed for: ${ghOrg}/${ghRepo}" | tee -a "$LOG_FILE"
+  # Trigger the follow-on workflow immediately for this repository only when
+  # both branch-count and SHA validation pass. Dispatch is asynchronous.
+  dispatchStatus="not_attempted"
+  if [[ "$ghExists" == "yes" && "$branchCountOk" == "true" && "$shaMatch" == "true" ]]; then
+    dispatchStatus="failed"
+    invokeWorkflow="${INVOKE_WORKFLOW_FILE:-invoke.yaml}"
+    invokeRef="${INVOKE_WORKFLOW_REF:-main}"
+    dispatchEnabled="${DISPATCH_PIPELINE_WORKFLOW:-true}"
 
-  echo "${ghOrg},${ghRepo},${bbsProjectKey},${bbsRepoSlug},${bbsBranchCount},${ghBranchCount},${branchCountOk},${defaultBranchBbs},${defaultBranchGh},${shaBbs},${shaGh},${shaMatch},${notes}" >> "$summary_csv"
+    if [[ "$dispatchEnabled" != "true" ]]; then
+      dispatchStatus="disabled"
+      log_info "Follow-on workflow dispatch is disabled for ${ghOrg}/${ghRepo}."
+    elif [[ -z "${GITHUB_REPOSITORY:-}" ]]; then
+      log_warning "GITHUB_REPOSITORY is not set; cannot dispatch ${invokeWorkflow} for ${ghOrg}/${ghRepo}."
+    elif ! command -v gh >/dev/null 2>&1; then
+      log_warning "GitHub CLI is unavailable; cannot dispatch ${invokeWorkflow} for ${ghOrg}/${ghRepo}."
+    else
+      log_info "Validation passed. Dispatching ${invokeWorkflow} for ${ghOrg}/${ghRepo}..."
+      if gh workflow run "$invokeWorkflow" \
+          --repo "$GITHUB_REPOSITORY" \
+          --ref "$invokeRef" \
+          -f project_key="$bbsProjectKey" \
+          -f bbs_repo="$bbsRepoSlug" \
+          -f github_org="$ghOrg" \
+          -f github_repo="$ghRepo"; then
+        dispatchStatus="queued"
+        log_success "Dispatched ${invokeWorkflow} for ${ghOrg}/${ghRepo}. The follow-on workflow will run independently."
+      else
+        dispatchStatus="failed"
+        log_warning "Could not dispatch ${invokeWorkflow} for ${ghOrg}/${ghRepo}. Repository validation remains successful; review permissions/workflow file and retry dispatch."
+      fi
+    fi
+  else
+    log_info "Not dispatching follow-on workflow for ${ghOrg}/${ghRepo}; validation did not pass."
+  fi
+
+  echo "✅ Validation completed for: ${ghOrg}/${ghRepo} (pipeline dispatch: ${dispatchStatus})" | tee -a "$LOG_FILE"
+
+  echo "${ghOrg},${ghRepo},${bbsProjectKey},${bbsRepoSlug},${bbsBranchCount},${ghBranchCount},${branchCountOk},${defaultBranchBbs},${defaultBranchGh},${shaBbs},${shaGh},${shaMatch},${notes},${dispatchStatus}" >> "$summary_csv"
 done < <(tail -n +2 "$CSV_PATH")
 
 echo "[$(date)] All validations from CSV completed" | tee -a "$LOG_FILE"
@@ -517,10 +553,10 @@ echo "[$(date)] All validations from CSV completed" | tee -a "$LOG_FILE"
 # Markdown table
 md="$SUMMARY_MD_PATH"
 {
-  echo "| GitHub Repo | BBS Repo | Branch Count (BBS/GH) | Branch Count Match | Latest SHA Match | Notes |"
-  echo "|---|---|---:|---|---|---|"
+  echo "| GitHub Repo | BBS Repo | Branch Count (BBS/GH) | Branch Count Match | Latest SHA Match | Pipeline Dispatch | Notes |"
+  echo "|---|---|---:|---|---|---|---|"
   # Read rows directly from the CSV file (no pipe → no subshell surprises)
-  while IFS=',' read -r ghOrg ghRepo bbsKey bbsRepo bcB ghC bcOk defaultBbs defaultGh shaBbs shaGh shaOk notes; do
+  while IFS=',' read -r ghOrg ghRepo bbsKey bbsRepo bcB ghC bcOk defaultBbs defaultGh shaBbs shaGh shaOk notes dispatchStatus; do
     # Skip empty lines
     [[ -z "$ghOrg" && -z "$ghRepo" ]] && continue
     printf "| %s/%s | %s/%s | %s/%s | %s | %s | %s |\n" \
@@ -529,6 +565,7 @@ md="$SUMMARY_MD_PATH"
       "$bcB" "$ghC" \
       "$( [[ "$bcOk" == "true" ]] && echo "✅" || echo "❌" )" \
       "$( [[ "$shaOk" == "true" ]] && echo "✅" || echo "❌" )" \
+      "${dispatchStatus:-N/A}" \
       "${notes}"
   done < <(tail -n +2 "$summary_csv")
 } > "$md"
