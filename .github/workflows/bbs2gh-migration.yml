@@ -575,6 +575,11 @@ jobs:
           BBS_DISABLE_SSL_VERIFY: ${{ vars.BBS_DISABLE_SSL_VERIFY }}
           COMMIT_CHECK: ${{ vars.COMMIT_CHECK }}
           FAIL_ON_VALIDATION_FAILURES: ${{ vars.FAIL_ON_VALIDATION_FAILURES }}
+          # The validation script dispatches invoke.yaml once per repo after
+          # branch-count and SHA checks both pass.
+          INVOKE_WORKFLOW_FILE: invoke.yaml
+          INVOKE_WORKFLOW_REF: main
+          DISPATCH_PIPELINE_WORKFLOW: 'true'
         run: |
           set -euo pipefail
           export GH_CONFIG_DIR="$RUNNER_TEMP/gh-dr"
@@ -601,9 +606,13 @@ jobs:
               total=$(awk -F',' 'NR>1 {c++} END{print c+0}' "$csv")
               passed=$(awk -F',' 'NR>1 && $7=="true" && $12=="true" {c++} END{print c+0}' "$csv")
               failed=$(( total - passed ))
+              dispatched=$(awk -F',' 'NR>1 && $14=="queued" {c++} END{print c+0}' "$csv")
+              dispatch_failed=$(awk -F',' 'NR>1 && $14=="failed" {c++} END{print c+0}' "$csv")
               echo "- **Total repos validated**: $total"
               echo "- **Fully matching**: ✅ $passed"
               echo "- **With discrepancies**: $( [[ "$failed" -gt 0 ]] && echo \"❌ $failed\" || echo \"0\" )"
+              echo "- **Follow-on workflows queued**: $dispatched"
+              echo "- **Follow-on dispatch failures**: $dispatch_failed"
               echo
             fi
             if [[ -n "$md" && -f "$md" ]]; then
