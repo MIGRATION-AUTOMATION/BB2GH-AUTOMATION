@@ -14,7 +14,7 @@
 #   $BITBUCKET_HOME/shared when BITBUCKET_HOME is set, else the gh bbs2gh default)
 # SSH_USER
 # SSH_PRIVATE_KEY_PATH or SSH_PRIVATE_KEY (raw PEM; should NOT be passphrase-protected)
-# GH_TOKEN/GH_PAT or gh auth login
+# GH_TOKEN/GH_PAT or gh auth login\n# INVOKE_WORKFLOW_FILE (optional; defaults to invoke.yml)\n# INVOKE_WORKFLOW_REF (optional; dispatch a specific branch/ref)
 #
 # Optional for Data Residency:
 #   --target-api-url https://api.github.com (default) or regional API endpoint
@@ -459,6 +459,32 @@ migrate_repository() {
 
     printf '[%s] [SUCCESS] Migration: %s/%s -> %s/%s\n' \
       "$(date)" "${projectKey}" "${bbsRepoSlug}" "${github_org}" "${github_repo}"
+    # Dispatch the target repository's invoke workflow immediately after migration.
+    # A dispatch failure is recorded as a warning and does not change migration success.
+    local invoke_workflow="${INVOKE_WORKFLOW_FILE:-invoke.yml}"
+    local target_repo="${github_org}/${github_repo}"
+    local dispatch_output=""
+    local dispatch_rc=0
+
+    printf '[%s] [INFO] Dispatching %s in %s immediately after migration...\\n' \
+      "$(date)" "${invoke_workflow}" "${target_repo}"
+
+    if [[ -n "${INVOKE_WORKFLOW_REF:-}" ]]; then
+      dispatch_output="$(gh workflow run "${invoke_workflow}" --repo "${target_repo}" --ref "${INVOKE_WORKFLOW_REF}" 2>&1)" || dispatch_rc=$?
+    else
+      dispatch_output="$(gh workflow run "${invoke_workflow}" --repo "${target_repo}" 2>&1)" || dispatch_rc=$?
+    fi
+
+    if (( dispatch_rc == 0 )); then
+      printf '[%s] [SUCCESS] Dispatched %s for %s\\n' \
+        "$(date)" "${invoke_workflow}" "${target_repo}"
+      [[ -n "${dispatch_output}" ]] && printf '%s\\n' "${dispatch_output}"
+    else
+      printf '[%s] [WARNING] Could not dispatch %s for %s (exit code: %s). Migration remains successful.\\n' \
+        "$(date)" "${invoke_workflow}" "${target_repo}" "${dispatch_rc}"
+      [[ -n "${dispatch_output}" ]] && printf '%s\\n' "${dispatch_output}"
+    fi
+
     return 0
   } >> "${log_file}" 2>&1
 }
