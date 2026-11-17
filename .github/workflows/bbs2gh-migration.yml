@@ -27,7 +27,7 @@ on:
       runner_label:
         description: "Runner label to run on (e.g. ubuntu-latest, or your self-hosted runner label)."
         required: false
-        default: ubuntu-latest
+        default: 'ubuntu-latest'
         type: string
       run_pre_validation:
         description: "Run Stage 1: pre-migration checks (open PRs)"
@@ -56,8 +56,78 @@ env:
   CSV_FILE: ${{ inputs.csv_file }}
   
 jobs:
+  runner_diagnostics:
+    name: Runner IP Details
+    runs-on: ${{ startsWith(inputs.runner_label, '[') && fromJson(inputs.runner_label) || inputs.runner_label }}
+    timeout-minutes: 5
+    steps:
+      - name: Print Runner Details and IP
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "======================================"
+          echo "GitHub Actions Runner / OpenShift Pod Details"
+          echo "======================================"
+          echo "Runner Name: ${RUNNER_NAME:-unknown}"
+          echo "Runner OS: ${RUNNER_OS:-unknown}"
+          echo "Runner Architecture: ${RUNNER_ARCH:-unknown}"
+          echo "Runner Environment: ${RUNNER_ENVIRONMENT:-unknown}"
+          echo "Hostname: $(hostname 2>/dev/null || echo unknown)"
+
+          echo
+          echo "Private IP Address(es):"
+          private_ip_found=false
+
+          # Do not depend on the 'ip' utility; it may not be installed in
+          # minimal OpenShift/Linux runner images.
+          if command -v hostname >/dev/null 2>&1; then
+            private_ips=$(hostname -I 2>/dev/null || true)
+            if [[ -n "$private_ips" ]]; then
+              echo "$private_ips"
+              private_ip_found=true
+            fi
+
+            if [[ "$private_ip_found" == false ]]; then
+              private_ips=$(hostname -i 2>/dev/null || true)
+              if [[ -n "$private_ips" ]]; then
+                echo "$private_ips"
+                private_ip_found=true
+              fi
+            fi
+          fi
+
+          # Fallback: resolve the pod/runner hostname.
+          if [[ "$private_ip_found" == false ]] && command -v getent >/dev/null 2>&1; then
+            getent hosts "$(hostname)" 2>/dev/null || true
+          fi
+
+          if [[ "$private_ip_found" == false ]]; then
+            echo "Could not determine the private IP using hostname. Check the OpenShift pod network configuration."
+          fi
+
+          echo
+          echo "Public Outbound IP Address (egress/NAT/proxy):"
+          if command -v curl >/dev/null 2>&1; then
+            if ! curl -fsS --max-time 15 https://api.ipify.org; then
+              echo "Unable to retrieve public outbound IP. Check internet access, proxy settings, and firewall rules."
+            fi
+            echo
+          elif command -v wget >/dev/null 2>&1; then
+            if ! wget -qO- --timeout=15 https://api.ipify.org; then
+              echo "Unable to retrieve public outbound IP. Check internet access, proxy settings, and firewall rules."
+            fi
+            echo
+          else
+            echo "Neither curl nor wget is installed; public IP lookup skipped."
+          fi
+
+          echo "Note: The private IP belongs to the runner host/pod. The public outbound IP is the address external services typically see."
+          echo "======================================"
+
   prechecks:
     name: Pre-check
+    needs: [runner_diagnostics]
     if: ${{ inputs.run_pre_validation == 'true' }}
     runs-on: ${{ startsWith(inputs.runner_label, '[') && fromJson(inputs.runner_label) || inputs.runner_label }}
     environment: ${{ inputs.environment }}
@@ -336,10 +406,10 @@ jobs:
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
           TARGET_API_URL: ${{ env.TARGET_API_URL }}
           AZURE_STORAGE_CONNECTION_STRING: ${{ secrets.AZURE_STORAGE_CONNECTION_STRING }}
-          # AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          # AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          # AWS_BUCKET_NAME: ${{ secrets.AWS_BUCKET_NAME }}
-          # AWS_REGION: ${{ secrets.AWS_REGION }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_BUCKET_NAME: ${{ secrets.AWS_BUCKET_NAME }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
           LARGE_FILE_REPOS_CSV: ${{ env.LARGE_FILE_REPOS_CSV }}
         run: |
           set -euo pipefail
@@ -589,8 +659,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          csv=$(ls -1t "$GITHUB_WORKSPACE"/validation-summary.csv 2>/dev/null | head -n 1 || true)
-          md=$(ls -1t "$GITHUB_WORKSPACE"/validation_summary_*.md 2>/dev/null | head -n 1 || true)
+          md=$(ls -1t "${{ runner.temp }}/bbs2gh-validate"/validation-summary-*.md 2>/dev/null | head -n 1 || true)
+          csv=$(ls -1t "${{ runner.temp }}/bbs2gh-validate"/validation-summary-*.csv 2>/dev/null | head -n 1 || true)
 
           {
             echo "**🔍 Validation Summary**"
@@ -599,7 +669,7 @@ jobs:
               echo "⚠️ No validation summary CSV found."
             else
               total=$(awk -F',' 'NR>1 {c++} END{print c+0}' "$csv")
-              passed=$(awk -F',' 'NR>1 && $7=="true" && $12=="true" {c++} END{print c+0}' "$csv")
+              passed=$(awk -F',' 'NR>1 && $7=="true" && $8=="true" {c++} END{print c+0}' "$csv")
               failed=$(( total - passed ))
               echo "- **Total repos validated**: $total"
               echo "- **Fully matching**: ✅ $passed"
@@ -619,8 +689,8 @@ jobs:
         with:
           name: validation-results-${{ github.run_id }}
           path: |
-            ${{ github.workspace }}/validation-log-*.txt
-            ${{ github.workspace }}/validation-summary.csv
-            ${{ github.workspace }}/validation_summary_*.md
+            ${{ runner.temp }}/bbs2gh-validate/validation-log-*.txt
+            ${{ runner.temp }}/bbs2gh-validate/validation-summary-*.csv
+            ${{ runner.temp }}/bbs2gh-validate/validation-summary-*.md
           retention-days: 30
           if-no-files-found: warn
