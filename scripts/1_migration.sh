@@ -430,7 +430,9 @@ migrate_repository() {
       "$(date)" "${BBS_BASE_URL}" "${projectKey}" "${bbsRepoSlug}" "${github_org}" "${github_repo}" \
       "$(printf "%q " "${STORAGE_ARGS[@]}")" \
       "${SSH_USER}" "${resolvedKey}" "${TARGET_API_URL}" "${gh_repo_visibility}"
+    echo "sleep 30 seconds initiated"
     sleep 30
+    echo "sleep 30 seconds completed"
     # Run migration: append output ONLY to log file (no tee to stdout)
     gh bbs2gh migrate-repo \
       --bbs-server-url "${BBS_BASE_URL}" \
