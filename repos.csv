@@ -1,3 +1,3 @@
 project-key,project-name,repo,github_org,github_repo,gh_repo_visibility
 BBSMIG,bbs-migration-demo,calotracker,BB2GH-MIGRATION,gh30-calotracker,private
-BBSMIG,bbs-migration-demo,lab8,,BB2GH-MIGRATION,gh30-lab8,private
+BBSMIG,bbs-migration-demo,lab8,BB2GH-MIGRATION,gh30-lab8,private
