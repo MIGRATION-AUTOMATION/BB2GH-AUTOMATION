@@ -1,626 +1,524 @@
-name: bbs2gh-migration
+
+name: bbs-large-file-scan
 
 on:
   workflow_dispatch:
     inputs:
       environment:
-        description: "GitHub Environment holding secrets & variables"
+        description: "GitHub Environment holding Bitbucket credentials"
         required: true
-        default: 'bbs-migration'
+        default: "bbs-migration"
         type: string
-      max_concurrent:
-        description: "Maximum concurrent migrations (1-10)"
-        required: false
-        default: '10'
-        type: choice
-        options: ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10']
-      verbose:
-        description: Enable verbose logging
-        required: false
-        default: false
-        type: boolean
+
       csv_file:
-        description: "CSV file to process (e.g. repos-batch1.csv)"
+        description: "CSV file containing Bitbucket repositories"
         required: true
         default: "repos.csv"
         type: string
+
       runner_label:
-        description: "Runner label to run on (e.g. ubuntu-latest, or your self-hosted runner label)."
+        description: "Runner label"
         required: false
         default: ubuntu-latest
         type: string
-      run_pre_validation:
-        description: "Run Stage 1: pre-migration checks (open PRs)"
+
+      large_file_threshold_mb:
+        description: "Large file threshold in MB"
         required: true
-        default: 'true'
-        type: choice
-        options: ['true', 'false']
-      run_migration:
-        description: "Run Stage 2: migration"
+        default: "100"
+        type: string
+
+      top_files:
+        description: "Number of largest files per repository"
         required: true
-        default: 'true'
-        type: choice
-        options: ['true', 'false']
-      run_post_validation:
-        description: "Run Stage 3: post-migration validation"
-        required: true
-        default: 'true'
-        type: choice
-        options: ['true', 'false']
-     
+        default: "20"
+        type: string
+
 permissions:
   contents: read
-  actions: write
 
-env:
-  CSV_FILE: ${{ inputs.csv_file }}
-  
 jobs:
-  prechecks:
-    name: Pre-check
-    if: ${{ inputs.run_pre_validation == 'true' }}
+  large-file-scan:
+
+    name: Bitbucket Large File Scan
+
     runs-on: ${{ startsWith(inputs.runner_label, '[') && fromJson(inputs.runner_label) || inputs.runner_label }}
+
     environment: ${{ inputs.environment }}
-    timeout-minutes: 50400
-    outputs:
-      open_pr_repos: ${{ steps.precheck-meta.outputs.open_pr_repos }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
 
-      - name: Validate CSV file
-        shell: bash
-        run: |
-          set -euo pipefail
-      
-          if [[ ! -f "$GITHUB_WORKSPACE/${CSV_FILE}" ]]; then
-            echo "::error::CSV file not found: $GITHUB_WORKSPACE/${CSV_FILE}"
-            echo "Available CSV files:"
-            find "$GITHUB_WORKSPACE" -maxdepth 1 -name "*.csv"
-            exit 1
-          fi
-      
-          echo "Using CSV: $GITHUB_WORKSPACE/${CSV_FILE}"
+    timeout-minutes: 1440
 
-      - name: Resolve BBS_BASE_URL (repo/environment variable)
-        shell: bash
-        env:
-          VAR_BBS_BASE_URL: ${{ vars.BBS_BASE_URL }}
-        run: |
-          set -euo pipefail
-          BBS_BASE_URL="${VAR_BBS_BASE_URL:-}"
-          if [[ -z "$BBS_BASE_URL" ]]; then
-            echo "::error::BBS_BASE_URL is not set. Set it as an Actions variable on the '${{ inputs.environment }}' environment (or repo-level) under Settings → Environments/Variables."
-            exit 1
-          fi
-          echo "BBS_BASE_URL=${BBS_BASE_URL}" >> "$GITHUB_ENV"
-          echo "Resolved BBS_BASE_URL=${BBS_BASE_URL}"
-
-      - name: Install jq
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! command -v jq >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y jq
-          fi
-
-      - name: Run prechecks (0_prechecks.sh)
-        shell: bash
-        env:
-          BBS_BASE_URL: ${{ env.BBS_BASE_URL }}
-          BBS_PAT: ${{ secrets.BBS_PAT }}
-          BBS_AUTH_TYPE: ${{ vars.BBS_AUTH_TYPE }}
-          BBS_USERNAME: ${{ vars.BBS_USERNAME }}
-          BBS_PASSWORD: ${{ secrets.BBS_PASSWORD }}
-          BBS_DISABLE_SSL_VERIFY: ${{ vars.BBS_DISABLE_SSL_VERIFY }}
-          BITBUCKET_HOME: ${{ vars.BITBUCKET_HOME }}
-          RUN_LARGE_FILE_SCAN: 'false'
-        run: |
-          set -euo pipefail
-          chmod +x scripts/*.sh || true
-          ./scripts/0_prechecks.sh -c "$GITHUB_WORKSPACE/${CSV_FILE}"
-
-      - name: Collect prechecks output + write summary
-        id: precheck-meta
-        if: always()
-        shell: bash
-        run: |
-          set -euo pipefail
-          out_csv=$(ls -1t bbs_pr_validation_output-*.csv 2>/dev/null | head -n 1 || true)
-
-          if [[ -n "$out_csv" && -f "$out_csv" ]]; then
-            open_pr_repos=$(awk -F',' 'NR>1 && $5 ~ /^[0-9]+$/ && $5+0 > 0 {c++} END{print c+0}' "$out_csv")
-          else
-            open_pr_repos=0
-          fi
-
-          echo "open_pr_repos=$open_pr_repos" >> "$GITHUB_OUTPUT"
-
-          {
-            if [[ -z "$out_csv" || ! -f "$out_csv" ]]; then
-              echo "⚠️ No pre-check output CSV found."
-            else
-              total=$(awk -F',' 'NR>1 {c++} END{print c+0}' "$out_csv")
-              ready=$(awk -F',' 'NR>1 && $7=="true" {c++} END{print c+0}' "$out_csv")
-              echo "- **Total repos checked**: $total"
-              echo "- **Ready to migrate**: ✅ $ready"
-              echo "- **With open PRs**: $open_pr_repos (informational — open PRs do not block migration)"
-              echo
-              echo "**Repo Details**"
-              echo
-              echo "| Project Key | Repo | Open PRs | Ready |"
-              echo "|-|-|-|-|"
-              awk -F',' 'NR>1 {
-                mark=($7=="true" ? "✅" : "⏭️ skipped");
-                printf("| `%s` | `%s` | %s | %s |\n", $1, $3, $5, mark);
-              }' "$out_csv"
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload prechecks output
-        if: always()
-        uses: actions/upload-artifact@v6
-        with:
-          name: bbs-prechecks-${{ github.run_id }}
-          path: |
-            bbs_pr_validation_output-*.csv
-          retention-days: 30
-          if-no-files-found: warn
-
-  approval:
-    name: Approve migration
-    runs-on: ${{ startsWith(inputs.runner_label, '[') && fromJson(inputs.runner_label) || inputs.runner_label }}
-    timeout-minutes: 50400
-    needs: [prechecks]
-    if: ${{ always()
-      && inputs.run_migration == 'true'
-      && (needs.prechecks.result == 'success' || (needs.prechecks.result == 'skipped' && inputs.run_pre_validation == 'false')) }}
-    environment: bbs-migration-approval
-    steps:
-      - name: Approved
-        shell: bash
-        run: echo "Migration approved - proceeding."
-
-  migrate:
-    name: Migration
-    runs-on: ${{ startsWith(inputs.runner_label, '[') && fromJson(inputs.runner_label) || inputs.runner_label }}
-    timeout-minutes: 50400
-    needs: [prechecks, approval]
-    if: ${{ always()
-      && inputs.run_migration == 'true'
-      && needs.approval.result == 'success'
-      && (needs.prechecks.result == 'success' || (needs.prechecks.result == 'skipped' && inputs.run_pre_validation == 'false')) }}
-    environment: ${{ inputs.environment }}
     env:
-      GH_TOKEN: ${{ secrets.GH_PAT }}
-      GH_PAT: ${{ secrets.GH_PAT }}
-      VERBOSE: ${{ inputs.verbose && '1' || '0' }}
+      CSV_FILE: ${{ inputs.csv_file }}
+      LARGE_FILE_THRESHOLD_MB: ${{ inputs.large_file_threshold_mb }}
+      TOP_FILES: ${{ inputs.top_files }}
+
+      BBS_BASE_URL: ${{ vars.BBS_BASE_URL }}
+      BBS_USERNAME: ${{ vars.BBS_USERNAME }}
+      BBS_PAT: ${{ secrets.BBS_PAT }}
+
     steps:
-      - name: Checkout
+
+      # ------------------------------------------------
+      # Step 1: Checkout
+      # ------------------------------------------------
+
+      - name: Checkout repository
         uses: actions/checkout@v6
 
-      - name: Write migration start summary
-        shell: bash
-        run: |
-          {
-            echo "⏳ Migration is in progress — results will appear here when the job completes."
-          } >> "$GITHUB_STEP_SUMMARY"
+      # ------------------------------------------------
+      # Step 2: Validate inputs
+      # ------------------------------------------------
 
-      - name: Resolve TARGET_API_URL (variable -> default) + derive GH_HOST
+      - name: Validate configuration
         shell: bash
-        env:
-          VAR_TARGET_API_URL: ${{ vars.TARGET_API_URL }}
-          VAR_BBS_BASE_URL: ${{ vars.BBS_BASE_URL }}
         run: |
           set -euo pipefail
 
-          TARGET_API_URL="${VAR_TARGET_API_URL:-}"
-          if [[ -z "$TARGET_API_URL" ]]; then
-            TARGET_API_URL="https://api.github.com"
-          fi
-
-          host=$(echo "${TARGET_API_URL}" | sed -E 's#^https?://##; s#/.*$##')
-          GH_HOST="${host#api.}"
-
-          echo "TARGET_API_URL=${TARGET_API_URL}" >> "$GITHUB_ENV"
-          echo "GH_HOST=${GH_HOST}" >> "$GITHUB_ENV"
-
-          echo "Resolved TARGET_API_URL=${TARGET_API_URL}"
-          echo "Resolved GH_HOST=${GH_HOST}"
-
-          BBS_BASE_URL="${VAR_BBS_BASE_URL:-}"
-          if [[ -z "$BBS_BASE_URL" ]]; then
-            echo "::error::BBS_BASE_URL is not set. Set it as an Actions variable on the '${{ inputs.environment }}' environment (or repo-level)."
+          if [[ ! -f "$GITHUB_WORKSPACE/$CSV_FILE" ]]; then
+            echo "::error::CSV file not found: $CSV_FILE"
             exit 1
           fi
-          echo "BBS_BASE_URL=${BBS_BASE_URL}" >> "$GITHUB_ENV"
-          echo "Resolved BBS_BASE_URL=${BBS_BASE_URL}"
 
-      - name: Check credentials are visible to this job
-        shell: bash
-        env:
-          GH_PAT_CHECK: ${{ secrets.GH_PAT }}
-        run: |
-          set -euo pipefail
-          if [[ -z "${GH_PAT_CHECK}" ]]; then
-            echo "::error::GH_PAT is empty. Add it (and BBS_PAT/BBS_PASSWORD, SSH_PRIVATE_KEY) to the '${{ inputs.environment }}' environment, or at repo level."
+          [[ -n "$BBS_BASE_URL" ]] || {
+            echo "::error::BBS_BASE_URL is missing"
             exit 1
-          fi
-          echo "GH_PAT is present."
+          }
 
-      - name: Verify GitHub CLI auth (non-interactive)
-        shell: bash
-        run: |
-          set -euo pipefail
-          gh --version
-          # gh auth status exits 1 if any stored account is invalid (e.g. stale hosts.yml from
-          # a previous run). Use gh api instead — it resolves credentials via GH_TOKEN env var
-          # only and is unaffected by stale config file entries.
-          gh api user --hostname "${GH_HOST}" --jq '.login' | xargs echo "Authenticated as:"
-
-      - name: Install dependencies (jq)
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! command -v jq >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y jq
-          fi
-
-      - name: Install gh-bbs2gh extension (DR-safe)
-        shell: bash
-        env:
-          # Installing extension from github.com using full URL; use anonymous access to avoid 401 with DR tokens.
-          GH_TOKEN: ''
-          GH_HOST: github.com
-        run: |
-          set -euo pipefail
-          if gh bbs2gh --version >/dev/null 2>&1; then
-            gh extension upgrade gh-bbs2gh || true
-          else
-            gh extension install https://github.com/github/gh-bbs2gh
-          fi
-          gh bbs2gh --version
-
-      - name: Normalize CSV header (remove spaces/CRLF/BOM)
-        shell: bash
-        run: |
-          set -euo pipefail
-          f="$GITHUB_WORKSPACE/${CSV_FILE}"
-          [[ -f "$f" ]] || { echo "::error::CSV not found: $f"; exit 1; }
-          sed -i 's/\r$//' "$f"
-          sed -i 's/, */,/g' "$f"
-          sed -i '1s/^\xEF\xBB\xBF//' "$f"
-          echo "CSV header after normalization:"
-          head -n 1 "$f"
-
-      - name: Create migration working directory
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "${{ runner.temp }}/bbs2gh-run"
-
-     # Use a clean GH_CONFIG_DIR so `gh auth status` inside 1_migration.sh resolves correctly for Data Residency endpoints.
-      - name: Prepare clean gh auth for migration
-        shell: bash
-        env:
-          # blank to force stored credential creation
-          GH_TOKEN: ''
-        run: |
-          set -euo pipefail
-          export GH_CONFIG_DIR="$RUNNER_TEMP/gh-dr"
-          rm -rf "$GH_CONFIG_DIR"
-          mkdir -p "$GH_CONFIG_DIR"
-
-          echo "$GH_PAT" | gh auth login --hostname "$GH_HOST" --with-token
-          gh auth status --hostname "$GH_HOST"
-          gh auth status
-
-      - name: Run migration (1_migration.sh)
-        shell: bash
-        working-directory: ${{ runner.temp }}/bbs2gh-run
-        env:
-          # CRITICAL: don’t use env-token auth during the script; use the stored token in GH_CONFIG_DIR
-          GH_TOKEN: ''
-          BBS_BASE_URL: ${{ env.BBS_BASE_URL }}
-          BBS_USERNAME: ${{ vars.BBS_USERNAME }}
-          BBS_PASSWORD: ${{ secrets.BBS_PASSWORD }}
-          BBS_DISABLE_SSL_VERIFY: ${{ vars.BBS_DISABLE_SSL_VERIFY }}
-          BITBUCKET_HOME: ${{ vars.BITBUCKET_HOME }}
-          BBS_SHARED_HOME: ${{ vars.BBS_SHARED_HOME }}
-          BBS_SSH_PORT: ${{ vars.BBS_SSH_PORT }}
-          BBS_ARCHIVE_DOWNLOAD_HOST: ${{ vars.BBS_ARCHIVE_DOWNLOAD_HOST }}
-          GH_PAT: ${{ secrets.GH_PAT }}
-          SSH_USER: ${{ vars.SSH_USER }}
-          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
-          TARGET_API_URL: ${{ env.TARGET_API_URL }}
-          AZURE_STORAGE_CONNECTION_STRING: ${{ secrets.AZURE_STORAGE_CONNECTION_STRING }}
-          # AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          # AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          # AWS_BUCKET_NAME: ${{ secrets.AWS_BUCKET_NAME }}
-          # AWS_REGION: ${{ secrets.AWS_REGION }}
-          LARGE_FILE_REPOS_CSV: ${{ env.LARGE_FILE_REPOS_CSV }}
-        run: |
-          set -euo pipefail
-          export GH_CONFIG_DIR="$RUNNER_TEMP/gh-dr"
-          chmod +x "$GITHUB_WORKSPACE"/scripts/*.sh || true
-
-          "$GITHUB_WORKSPACE"/scripts/1_migration.sh \
-            --csv "$GITHUB_WORKSPACE/${CSV_FILE}" \
-            --max-concurrent "${{ inputs.max_concurrent }}" \
-            --target-api-url "${TARGET_API_URL}"
-
-      - name: Upload migration logs
-        if: always()
-        uses: actions/upload-artifact@v6
-        with:
-          name: migration-logs-${{ github.run_id }}
-          path: |
-            ${{ runner.temp }}/bbs2gh-run/migration-*.txt
-            ${{ runner.temp }}/bbs2gh-run/*.log
-          retention-days: 90
-          if-no-files-found: warn
-
-      - name: Upload migration output CSV
-        if: always()
-        uses: actions/upload-artifact@v6
-        with:
-          name: migration-output-csv-${{ github.run_id }}
-          path: ${{ runner.temp }}/bbs2gh-run/repo_migration_output-*.csv
-          retention-days: 90
-          if-no-files-found: warn
-
-      - name: Write migration step summary
-        if: always()
-        shell: bash
-        run: |
-          set -euo pipefail
-          out_csv=$(ls -1t "${{ runner.temp }}/bbs2gh-run"/repo_migration_output-*.csv 2>/dev/null | head -n 1 || true)
-
-          {
-            echo "**📦 Migration Summary**"
-            echo
-            if [[ -z "$out_csv" || ! -f "$out_csv" ]]; then
-              echo "⚠️ No migration output CSV found."
-            else
-              total=$(awk -F',' 'NR>1 {c++} END{print c+0}' "$out_csv")
-              succeeded=$(awk -F',' 'NR>1 {gsub(/"/, "", $7); if ($7=="Success") c++} END{print c+0}' "$out_csv")
-              failed=$(awk -F',' 'NR>1 {gsub(/"/, "", $7); if ($7=="Failure") c++} END{print c+0}' "$out_csv")
-              skipped=$(awk -F',' 'NR>1 {gsub(/"/, "", $7); if ($7=="Skipped - Large Files") c++} END{print c+0}' "$out_csv")
-
-              echo "- **Total repos**: $total"
-              echo "- **Migrated**: ✅ $succeeded"
-              echo "- **Failed**: $( [[ "$failed" -gt 0 ]] && echo "❌ $failed" || echo "0" )"
-              echo "- **Skipped (large files)**: $( [[ "$skipped" -gt 0 ]] && echo "⏭️ $skipped" || echo "0" )"
-              echo
-              echo "**Repo-wise Results**"
-              echo
-              echo "| Project Key | BBS Repo | GitHub Org | GitHub Repo | Status | Log |"
-              echo "|-|-|-|-|-|-|"
-              awk -F',' 'NR>1 {
-                for(i=1;i<=NF;i++) gsub(/"/,"",$i);
-                mark=($7=="Success"?"✅":($7=="Skipped - Large Files"?"⏭️":"❌"));
-                printf("| `%s` | `%s` | `%s` | `%s` | %s %s | `%s` |\n",
-                  $1, $3, $4, $5, mark, $7, $8);
-              }' "$out_csv"
-
-              if [[ "$skipped" -gt 0 ]]; then
-                echo
-                echo "**⏭️ Deferred for Git LFS migration**"
-                echo
-                echo "These repos were flagged by the Git LFS scan and skipped here. Migrate them with the **bbs2gh-gitlfs.yml** workflow."
-                echo
-                echo "| Project Key | BBS Repo | GitHub Org | GitHub Repo |"
-                echo "|-|-|-|-|"
-                awk -F',' 'NR>1 {
-                  for(i=1;i<=NF;i++) gsub(/"/,"",$i);
-                  if ($7=="Skipped - Large Files") printf("| `%s` | `%s` | `%s` | `%s` |\n", $1, $3, $4, $5);
-                }' "$out_csv"
-              fi
-            fi
-          } > "$GITHUB_STEP_SUMMARY"
-
-  validate:
-    name: Post-migration Validation
-    runs-on: ${{ startsWith(inputs.runner_label, '[') && fromJson(inputs.runner_label) || inputs.runner_label }}
-    timeout-minutes: 50400
-    needs: [migrate]
-    environment: ${{ inputs.environment }}
-    if: ${{ always()
-      && inputs.run_post_validation == 'true'
-      && needs.migrate.result != 'cancelled'
-      && (needs.migrate.result == 'success' || (needs.migrate.result == 'skipped' && inputs.run_migration == 'false')) }}
-    env:
-      GH_TOKEN: ${{ secrets.GH_PAT }}
-      GH_PAT: ${{ secrets.GH_PAT }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Write validation start summary
-        shell: bash
-        run: |
-          {
-            echo "⏳ Validation is in progress — results will appear here when the job completes."
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Resolve TARGET_API_URL (variable -> default) + derive GH_HOST
-        shell: bash
-        env:
-          VAR_TARGET_API_URL: ${{ vars.TARGET_API_URL }}
-          VAR_BBS_BASE_URL: ${{ vars.BBS_BASE_URL }}
-        run: |
-          set -euo pipefail
-          TARGET_API_URL="${VAR_TARGET_API_URL:-}"
-          if [[ -z "$TARGET_API_URL" ]]; then
-            TARGET_API_URL="https://api.github.com"
-          fi
-          host=$(echo "${TARGET_API_URL}" | sed -E 's#^https?://##; s#/.*$##')
-          GH_HOST="${host#api.}"
-          echo "TARGET_API_URL=${TARGET_API_URL}" >> "$GITHUB_ENV"
-          echo "GH_HOST=${GH_HOST}" >> "$GITHUB_ENV"
-
-          BBS_BASE_URL="${VAR_BBS_BASE_URL:-}"
-          if [[ -z "$BBS_BASE_URL" ]]; then
-            echo "::error::BBS_BASE_URL is not set. Set it as an Actions variable on the '${{ inputs.environment }}' environment (or repo-level)."
+          [[ -n "$BBS_USERNAME" ]] || {
+            echo "::error::BBS_USERNAME is missing"
             exit 1
-          fi
-          echo "BBS_BASE_URL=${BBS_BASE_URL}" >> "$GITHUB_ENV"
-          echo "Resolved BBS_BASE_URL=${BBS_BASE_URL}"
+          }
 
-      - name: Install dependencies (jq, python3)
+          [[ -n "$BBS_PAT" ]] || {
+            echo "::error::BBS_PAT is missing"
+            exit 1
+          }
+
+          [[ "$LARGE_FILE_THRESHOLD_MB" =~ ^[0-9]+$ ]] || {
+            echo "::error::Invalid large file threshold"
+            exit 1
+          }
+
+          [[ "$TOP_FILES" =~ ^[0-9]+$ ]] && (( TOP_FILES > 0 )) || {
+            echo "::error::TOP_FILES must be greater than zero"
+            exit 1
+          }
+
+          sed -i 's/\r$//' "$GITHUB_WORKSPACE/$CSV_FILE"
+          sed -i '1s/^\xEF\xBB\xBF//' "$GITHUB_WORKSPACE/$CSV_FILE"
+
+          echo "Bitbucket URL: $BBS_BASE_URL"
+          echo "CSV file: $CSV_FILE"
+          echo "Large file threshold: ${LARGE_FILE_THRESHOLD_MB} MB"
+
+      # ------------------------------------------------
+      # Step 3: Install dependencies
+      # ------------------------------------------------
+
+      - name: Install dependencies
         shell: bash
         run: |
           set -euo pipefail
-          if ! command -v jq >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y jq python3
-          fi
 
-      - name: Create validation working directory
+          sudo apt-get update
+
+          sudo apt-get install -y \
+            git \
+            jq \
+            python3 \
+            golang-go
+
+          git --version
+          python3 --version
+          go version
+
+      # ------------------------------------------------
+      # Step 4: Install git-sizer
+      # ------------------------------------------------
+
+      - name: Install git-sizer
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "${{ runner.temp }}/bbs2gh-validate"
 
-      - name: Download migration output CSV
-        continue-on-error: true
-        uses: actions/download-artifact@v6
-        with:
-          name: migration-output-csv-${{ github.run_id }}
-          path: ${{ runner.temp }}/bbs2gh-migrate-out
+          mkdir -p "$RUNNER_TEMP/bin"
 
-      - name: Build filtered CSV (successful migrations only)
-        id: filter-csv
+          GOBIN="$RUNNER_TEMP/bin" \
+            go install github.com/github/git-sizer@latest
+
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+          "$RUNNER_TEMP/bin/git-sizer" --version
+
+      # ------------------------------------------------
+      # Step 5: Prepare working directories
+      # ------------------------------------------------
+
+      - name: Prepare scan directories
         shell: bash
         run: |
           set -euo pipefail
-          filtered="${{ runner.temp }}/bbs2gh-validate/repos-validated.csv"
-          mapfile -t mig_csvs < <(ls -1 "${{ runner.temp }}/bbs2gh-migrate-out"/repo_migration_output-*.csv 2>/dev/null || true)
 
-          if [[ "${#mig_csvs[@]}" -eq 0 ]]; then
-            echo "::warning::No migration output CSV found — falling back to full repos.csv"
-            tr -d '\r' < "$GITHUB_WORKSPACE/${CSV_FILE}" \
-            | sed '1s/^\xEF\xBB\xBF//' \
-            | grep -v '^[[:space:]]*$' \
-            > "$filtered"
-            count=$(awk 'NR>1' "$filtered" | wc -l | tr -d ' ')
-          else
-            # IMPORTANT: this header must match the exact field order the awk
-            # below emits (project-key,project-name,repo,github_org,github_repo,
-            # gh_repo_visibility) — NOT the original repos.csv's column layout,
-            # which may carry extra metadata columns (url, repo size, PR count,
-            # etc.) in a different order. Copying repos.csv's own header here
-            # was the bug: it advertised 12 columns while the rows below only
-            # ever have 6, so github_org/github_repo resolved to the wrong index
-            # downstream in validation.
-            echo "project-key,project-name,repo,github_org,github_repo,gh_repo_visibility" > "$filtered"
-            # Keep rows where col 7 (Migration_Status) == Success, across the standard and large-file runs
-            for c in "${mig_csvs[@]}"; do
-              # NOTE: redirected to stderr (>&2) so this log line is NOT captured
-              # by the pipeline below and written into the CSV data file.
-              echo "Reading migration output: $c" >&2
-              tr -d '\r' < "$c" | awk -F',' 'NR>1 && NF>=6 { gsub(/"/, "", $7); if ($7=="Success") print $1","$2","$3","$4","$5","$6 }'
-            done | grep -v '^[[:space:]]*$' | sort -u >> "$filtered"
-            count=$(awk 'NR>1' "$filtered" | wc -l | tr -d ' ')
-            echo "Repos to validate: $count"
-          fi
-          echo "count=$count" >> "$GITHUB_OUTPUT"
-          echo "filtered_csv=$filtered" >> "$GITHUB_OUTPUT"
-          echo "Filtered CSV header:"
-          head -n 1 "$filtered" | cat -A
-          
-          python3 - "$filtered" <<'PY'
+          mkdir -p "$RUNNER_TEMP/bbs-large-file-scan/repos"
+          mkdir -p "$GITHUB_WORKSPACE/large-file-reports"
+
+      # ------------------------------------------------
+      # Step 6: Configure Git authentication
+      # ------------------------------------------------
+
+      - name: Configure Bitbucket authentication
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ASKPASS="$RUNNER_TEMP/bbs-askpass.sh"
+
+          cat > "$ASKPASS" <<'EOF'
+          #!/bin/bash
+
+          case "$1" in
+            *Username*)
+              printf '%s\n' "$BBS_USERNAME"
+              ;;
+            *Password*)
+              printf '%s\n' "$BBS_PAT"
+              ;;
+            *)
+              exit 1
+              ;;
+          esac
+          EOF
+
+          chmod 700 "$ASKPASS"
+
+          echo "GIT_ASKPASS=$ASKPASS" >> "$GITHUB_ENV"
+          echo "GIT_TERMINAL_PROMPT=0" >> "$GITHUB_ENV"
+
+          echo "Bitbucket authentication configured."
+
+      # ------------------------------------------------
+      # Step 7: Scan repositories
+      # ------------------------------------------------
+
+      - name: Clone repositories and run git-sizer
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
           import csv
-          import sys
-          
-          with open(sys.argv[1], encoding="utf-8-sig", newline="") as handle:
-              reader = csv.reader(handle)
-              print("Parsed columns:", next(reader))
+          import os
+          import subprocess
+          import shutil
+          from pathlib import Path
+
+          workspace = Path(os.environ["GITHUB_WORKSPACE"])
+          csv_file = workspace / os.environ["CSV_FILE"]
+
+          base_url = os.environ["BBS_BASE_URL"].rstrip("/")
+          threshold = int(os.environ["LARGE_FILE_THRESHOLD_MB"]) * 1024 * 1024
+          top_n = int(os.environ["TOP_FILES"])
+
+          work_dir = Path(os.environ["RUNNER_TEMP"]) / "bbs-large-file-scan"
+          repo_dir = work_dir / "repos"
+          report_dir = workspace / "large-file-reports"
+
+          repo_dir.mkdir(parents=True, exist_ok=True)
+          report_dir.mkdir(parents=True, exist_ok=True)
+
+          summary_file = report_dir / "large_file_summary.csv"
+
+          summary_fields = [
+              "project_key",
+              "repository",
+              "status",
+              "total_blobs",
+              "large_blobs",
+              "largest_blob_mb",
+              "repository_size_mb",
+              "git_sizer_report",
+              "largest_files_report",
+              "error"
+          ]
+
+          summary_rows = []
+
+          def run_command(command, cwd=None, env=None):
+              return subprocess.run(
+                  command,
+                  cwd=cwd,
+                  env=env,
+                  text=True,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+                  check=True
+              )
+
+          with open(csv_file, newline="", encoding="utf-8-sig") as f:
+
+              reader = csv.DictReader(f)
+
+              required = {"project-key", "repo"}
+
+              if not required.issubset(set(reader.fieldnames or [])):
+                  raise RuntimeError(
+                      "CSV must contain project-key and repo columns"
+                  )
+
+              repositories = list(reader)
+
+          print(f"Repositories found: {len(repositories)}")
+
+          git_env = os.environ.copy()
+          git_env["GIT_TERMINAL_PROMPT"] = "0"
+
+          for index, row in enumerate(repositories, start=1):
+
+              project = (row.get("project-key") or "").strip()
+              repository = (row.get("repo") or "").strip()
+
+              if not project or not repository:
+                  print(f"Skipping row {index}: missing project-key or repo")
+                  continue
+
+              print(f"\n[{index}/{len(repositories)}] Scanning {project}/{repository}")
+
+              safe_name = f"{index}_{project}_{repository}"
+
+              local_repo = repo_dir / f"{safe_name}.git"
+
+              git_report = report_dir / f"{safe_name}_git_sizer.txt"
+              files_report = report_dir / f"{safe_name}_largest_files.csv"
+
+              clone_url = (
+                  f"{base_url}/scm/{project}/{repository}.git"
+              )
+
+              try:
+
+                  if local_repo.exists():
+                      shutil.rmtree(local_repo)
+
+                  # Full mirror clone to include all advertised refs.
+                  run_command(
+                      ["git", "clone", "--mirror", clone_url, str(local_repo)],
+                      env=git_env
+                  )
+
+                  # Run git-sizer.
+                  result = run_command(
+                      ["git-sizer", "--verbose"],
+                      cwd=local_repo,
+                      env=git_env
+                  )
+
+                  git_report.write_text(
+                      result.stdout + result.stderr,
+                      encoding="utf-8"
+                  )
+
+                  # Identify individual blobs across Git history.
+                  rev_list = subprocess.Popen(
+                      ["git", "rev-list", "--objects", "--all"],
+                      cwd=local_repo,
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.PIPE,
+                      text=True,
+                      env=git_env
+                  )
+
+                  cat_file = subprocess.Popen(
+                      [
+                          "git",
+                          "cat-file",
+                          "--batch-check=%(objecttype) %(objectname) %(objectsize) %(rest)"
+                      ],
+                      cwd=local_repo,
+                      stdin=rev_list.stdout,
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.PIPE,
+                      text=True,
+                      env=git_env
+                  )
+
+                  rev_list.stdout.close()
+
+                  blobs = []
+                  large_blobs = 0
+
+                  for line in cat_file.stdout:
+
+                      parts = line.rstrip("\n").split(" ", 3)
+
+                      if len(parts) < 3 or parts[0] != "blob":
+                          continue
+
+                      object_id = parts[1]
+                      size = int(parts[2])
+                      path = parts[3] if len(parts) > 3 else ""
+
+                      blobs.append((size, path, object_id))
+
+                      if size >= threshold:
+                          large_blobs += 1
+
+                  cat_file.stdout.close()
+
+                  cat_return = cat_file.wait()
+                  rev_return = rev_list.wait()
+
+                  if cat_return != 0 or rev_return != 0:
+                      raise RuntimeError("Failed to inspect Git objects")
+
+                  blobs.sort(reverse=True)
+
+                  largest = blobs[0][0] if blobs else 0
+
+                  # Write largest files report.
+                  with open(files_report, "w", newline="", encoding="utf-8") as f:
+
+                      writer = csv.writer(f)
+
+                      writer.writerow([
+                          "rank",
+                          "file_path",
+                          "size_bytes",
+                          "size_mb",
+                          "object_id",
+                          "above_threshold"
+                      ])
+
+                      for rank, (size, path, oid) in enumerate(
+                          blobs[:top_n], start=1
+                      ):
+
+                          writer.writerow([
+                              rank,
+                              path,
+                              size,
+                              round(size / (1024 * 1024), 2),
+                              oid,
+                              "Yes" if size >= threshold else "No"
+                          ])
+
+                  # Calculate mirror repository size.
+                  repo_size = sum(
+                      p.stat().st_size
+                      for p in local_repo.rglob("*")
+                      if p.is_file()
+                  )
+
+                  summary_rows.append({
+                      "project_key": project,
+                      "repository": repository,
+                      "status": "Success",
+                      "total_blobs": len(blobs),
+                      "large_blobs": large_blobs,
+                      "largest_blob_mb": round(
+                          largest / (1024 * 1024), 2
+                      ),
+                      "repository_size_mb": round(
+                          repo_size / (1024 * 1024), 2
+                      ),
+                      "git_sizer_report": git_report.name,
+                      "largest_files_report": files_report.name,
+                      "error": ""
+                  })
+
+                  print(
+                      f"SUCCESS: {project}/{repository} | "
+                      f"Blobs: {len(blobs)} | "
+                      f"Large blobs: {large_blobs}"
+                  )
+
+              except Exception as exc:
+
+                  print(f"ERROR scanning {project}/{repository}: {exc}")
+
+                  summary_rows.append({
+                      "project_key": project,
+                      "repository": repository,
+                      "status": "Failed",
+                      "total_blobs": 0,
+                      "large_blobs": 0,
+                      "largest_blob_mb": 0,
+                      "repository_size_mb": 0,
+                      "git_sizer_report": "",
+                      "largest_files_report": "",
+                      "error": str(exc)
+                  })
+
+          with open(summary_file, "w", newline="", encoding="utf-8") as f:
+
+              writer = csv.DictWriter(
+                  f,
+                  fieldnames=summary_fields
+              )
+
+              writer.writeheader()
+              writer.writerows(summary_rows)
+
+          total = len(summary_rows)
+          successful = sum(
+              r["status"] == "Success" for r in summary_rows
+          )
+          failed = total - successful
+          large_repos = sum(
+              r["status"] == "Success" and int(r["large_blobs"]) > 0
+              for r in summary_rows
+          )
+
+          print("\n========== SCAN SUMMARY ==========")
+          print(f"Total repositories : {total}")
+          print(f"Successful scans   : {successful}")
+          print(f"Failed scans       : {failed}")
+          print(f"Repos with large blobs: {large_repos}")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+
+              f.write("## Bitbucket Large File Scan Summary\n\n")
+              f.write(f"- Total repositories: {total}\n")
+              f.write(f"- Successful scans: {successful}\n")
+              f.write(f"- Failed scans: {failed}\n")
+              f.write(f"- Repositories with large blobs: {large_repos}\n\n")
+
+              f.write("| Project | Repository | Status | Total Blobs | Large Blobs | Largest Blob (MB) |\n")
+              f.write("|---|---|---|---:|---:|---:|\n")
+
+              for r in summary_rows:
+
+                  f.write(
+                      f"| {r['project_key']} "
+                      f"| {r['repository']} "
+                      f"| {r['status']} "
+                      f"| {r['total_blobs']} "
+                      f"| {r['large_blobs']} "
+                      f"| {r['largest_blob_mb']} |\n"
+                  )
+
           PY
 
-      - name: Skip validation if no repos succeeded
-        if: steps.filter-csv.outputs.count == '0'
-        shell: bash
-        run: |
-          echo "::notice::No repositories migrated successfully (failed and/or skipped) — skipping validation."
-          echo "ℹ️ No repositories were successfully migrated — validation skipped." >> "$GITHUB_STEP_SUMMARY"
-          exit 0
+      # ------------------------------------------------
+      # Step 8: Upload reports
+      # ------------------------------------------------
 
-      # Use a clean GH_CONFIG_DIR so `gh auth status` inside 2_validation.sh resolves correctly for Data Residency endpoints.
-      - name: Prepare clean gh auth for validation
-        shell: bash
-        env:
-          GH_TOKEN: ''
-        run: |
-          set -euo pipefail
-          export GH_CONFIG_DIR="$RUNNER_TEMP/gh-dr"
-          # reuse the same config dir created in migrate if present; if not, create
-          mkdir -p "$GH_CONFIG_DIR"
-          echo "$GH_PAT" | gh auth login --hostname "$GH_HOST" --with-token
-          gh auth status --hostname "$GH_HOST"
-          gh auth status
-
-      - name: Run validation (2_validation.sh)
-        shell: bash
-        working-directory: ${{ runner.temp }}/bbs2gh-validate
-        env:
-          GH_TOKEN: ''
-          BBS_BASE_URL: ${{ env.BBS_BASE_URL }}
-          BBS_PAT: ${{ secrets.BBS_PAT }}
-          BBS_AUTH_TYPE: ${{ vars.BBS_AUTH_TYPE }}
-          BBS_USERNAME: ${{ vars.BBS_USERNAME }}
-          BBS_PASSWORD: ${{ secrets.BBS_PASSWORD }}
-          BBS_DISABLE_SSL_VERIFY: ${{ vars.BBS_DISABLE_SSL_VERIFY }}
-          COMMIT_CHECK: ${{ vars.COMMIT_CHECK }}
-          FAIL_ON_VALIDATION_FAILURES: ${{ vars.FAIL_ON_VALIDATION_FAILURES }}
-        run: |
-          set -euo pipefail
-          export GH_CONFIG_DIR="$RUNNER_TEMP/gh-dr"
-          chmod +x "$GITHUB_WORKSPACE"/scripts/*.sh || true
-
-          "$GITHUB_WORKSPACE"/scripts/2_validation.sh \
-            -c "${{ steps.filter-csv.outputs.filtered_csv }}" \
-            -b "${BBS_BASE_URL}"
-
-      - name: Write validation step summary
-        if: always()
-        shell: bash
-        run: |
-          set -euo pipefail
-          csv=$(ls -1t "$GITHUB_WORKSPACE"/validation-summary.csv 2>/dev/null | head -n 1 || true)
-          md=$(ls -1t "$GITHUB_WORKSPACE"/validation_summary_*.md 2>/dev/null | head -n 1 || true)
-
-          {
-            echo "**🔍 Validation Summary**"
-            echo
-            if [[ -z "$csv" || ! -f "$csv" ]]; then
-              echo "⚠️ No validation summary CSV found."
-            else
-              total=$(awk -F',' 'NR>1 {c++} END{print c+0}' "$csv")
-              passed=$(awk -F',' 'NR>1 && $7=="true" && $12=="true" {c++} END{print c+0}' "$csv")
-              failed=$(( total - passed ))
-              echo "- **Total repos validated**: $total"
-              echo "- **Fully matching**: ✅ $passed"
-              echo "- **With discrepancies**: $( [[ "$failed" -gt 0 ]] && echo \"❌ $failed\" || echo \"0\" )"
-              echo
-            fi
-            if [[ -n "$md" && -f "$md" ]]; then
-              echo "**Repo-wise Results**"
-              echo
-              cat "$md"
-            fi
-          } > "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload validation outputs
+      - name: Upload large file scan reports
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: validation-results-${{ github.run_id }}
-          path: |
-            ${{ github.workspace }}/validation-log-*.txt
-            ${{ github.workspace }}/validation-summary.csv
-            ${{ github.workspace }}/validation_summary_*.md
+          name: bbs-large-file-scan-${{ github.run_id }}
+          path: large-file-reports/
           retention-days: 30
           if-no-files-found: warn
+
+      # ------------------------------------------------
+      # Step 9: Cleanup
+      # ------------------------------------------------
+
+      - name: Cleanup temporary repositories
+        if: always()
+        shell: bash
+        run: |
+          rm -rf "$RUNNER_TEMP/bbs-large-file-scan"
+          rm -f "$RUNNER_TEMP/bbs-askpass.sh"
