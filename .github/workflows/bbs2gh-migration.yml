@@ -1,11 +1,11 @@
 
-name: Bitbucket Large File Scan
+name: bbs-large-file-scan
 
 on:
   workflow_dispatch:
     inputs:
       environment:
-        description: "GitHub Environment holding Bitbucket credentials and variables"
+        description: "GitHub Environment holding Bitbucket credentials"
         required: true
         default: "bbs-migration"
         type: string
@@ -17,15 +17,21 @@ on:
         type: string
 
       runner_label:
-        description: "Runner label (e.g. ubuntu-latest or [self-hosted, Linux])"
+        description: 'Runner label (ubuntu-latest or ["self-hosted","Linux"])'
         required: false
-        default: "ubuntu-latest"
+        default: ubuntu-latest
         type: string
 
       threshold_mb:
-        description: "Report files larger than this size in MB"
+        description: "Report files larger than this size in MiB"
         required: true
         default: "400"
+        type: string
+
+      min_free_disk_gb:
+        description: "Minimum free disk space required before cloning"
+        required: true
+        default: "20"
         type: string
 
 permissions:
@@ -37,206 +43,148 @@ jobs:
 
     runs-on: ${{ startsWith(inputs.runner_label, '[') && fromJson(inputs.runner_label) || inputs.runner_label }}
 
-    environment: ${{ inputs.environment }}
+    timeout-minutes: 1440
 
-    timeout-minutes: 50400
+    environment: ${{ inputs.environment }}
 
     env:
       CSV_FILE: ${{ inputs.csv_file }}
       THRESHOLD_MB: ${{ inputs.threshold_mb }}
+      MIN_FREE_DISK_GB: ${{ inputs.min_free_disk_gb }}
+      BBS_BASE_URL: ${{ vars.BBS_BASE_URL }}
+      BBS_USERNAME: ${{ vars.BBS_USERNAME }}
+      BBS_PAT: ${{ secrets.BBS_PAT }}
 
     steps:
       # --------------------------------------------------
-      # 1. Checkout repository
+      # 1. Checkout
       # --------------------------------------------------
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v6
 
       # --------------------------------------------------
-      # 2. Validate CSV
+      # 2. Validate inputs and CSV
       # --------------------------------------------------
-      - name: Validate CSV file
+      - name: Validate inputs and CSV
         shell: bash
         run: |
           set -euo pipefail
 
-          CSV_PATH="$GITHUB_WORKSPACE/${CSV_FILE}"
-
-          if [[ ! -f "$CSV_PATH" ]]; then
-            echo "::error::CSV file not found: $CSV_PATH"
+          if [[ ! -f "$GITHUB_WORKSPACE/$CSV_FILE" ]]; then
+            echo "::error::CSV file not found: $CSV_FILE"
             exit 1
           fi
 
-          echo "Using CSV: $CSV_PATH"
-          sed -i 's/\r$//' "$CSV_PATH"
-          sed -i '1s/^\xEF\xBB\xBF//' "$CSV_PATH"
-
-          echo "CSV header:"
-          head -n 1 "$CSV_PATH"
-
-      # --------------------------------------------------
-      # 3. Resolve Bitbucket URL
-      # --------------------------------------------------
-      - name: Resolve Bitbucket configuration
-        shell: bash
-        env:
-          VAR_BBS_BASE_URL: ${{ vars.BBS_BASE_URL }}
-          VAR_BBS_USERNAME: ${{ vars.BBS_USERNAME }}
-        run: |
-          set -euo pipefail
-
-          if [[ -z "${VAR_BBS_BASE_URL:-}" ]]; then
+          if [[ -z "$BBS_BASE_URL" ]]; then
             echo "::error::BBS_BASE_URL is not configured."
             exit 1
           fi
 
-          if [[ -z "${VAR_BBS_USERNAME:-}" ]]; then
-            echo "::error::BBS_USERNAME is not configured."
+          if [[ -z "$BBS_USERNAME" || -z "$BBS_PAT" ]]; then
+            echo "::error::Bitbucket credentials are missing."
             exit 1
           fi
 
-          echo "BBS_BASE_URL=${VAR_BBS_BASE_URL%/}" >> "$GITHUB_ENV"
-          echo "BBS_USERNAME=${VAR_BBS_USERNAME}" >> "$GITHUB_ENV"
+          if ! [[ "$THRESHOLD_MB" =~ ^[0-9]+$ ]] || (( THRESHOLD_MB < 1 )); then
+            echo "::error::threshold_mb must be a positive integer."
+            exit 1
+          fi
 
-          echo "Bitbucket URL configuration resolved."
+          if ! [[ "$MIN_FREE_DISK_GB" =~ ^[0-9]+$ ]]; then
+            echo "::error::min_free_disk_gb must be a non-negative integer."
+            exit 1
+          fi
+
+          echo "CSV file: $CSV_FILE"
+          echo "Large file threshold: ${THRESHOLD_MB} MiB"
+          echo "Minimum free disk space: ${MIN_FREE_DISK_GB} GB"
 
       # --------------------------------------------------
-      # 4. Install dependencies and git-sizer
+      # 3. Install dependencies
       # --------------------------------------------------
-      - name: Install dependencies and git-sizer
+      - name: Install dependencies
         shell: bash
         run: |
           set -euo pipefail
 
-          if ! command -v git >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y git
+          if ! command -v git >/dev/null 2>&1 || \
+             ! command -v python3 >/dev/null 2>&1 || \
+             ! command -v jq >/dev/null 2>&1; then
+
+            if command -v apt-get >/dev/null 2>&1; then
+              sudo apt-get update
+              sudo apt-get install -y git python3 jq
+            else
+              echo "::error::Install git, python3 and jq on this runner."
+              exit 1
+            fi
           fi
 
-          if ! command -v jq >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y jq
-          fi
-
-          if ! command -v python3 >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y python3
-          fi
-
-          if ! command -v go >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y golang-go
-          fi
-
-          echo "Installing git-sizer..."
-
-          go install github.com/github/git-sizer@latest
-
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-
-          echo "git-sizer installation completed."
+          git --version
+          python3 --version
 
       # --------------------------------------------------
-      # 5. Verify git-sizer
+      # 4. Install Go and git-sizer
       # --------------------------------------------------
-      - name: Verify git-sizer installation
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "stable"
+
+      - name: Install git-sizer
         shell: bash
         run: |
           set -euo pipefail
+
+          if ! command -v git-sizer >/dev/null 2>&1; then
+            echo "Installing git-sizer..."
+
+            go install github.com/github/git-sizer@latest
+
+            echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+            export PATH="$(go env GOPATH)/bin:$PATH"
+          fi
 
           git-sizer --version
-          git --version
 
       # --------------------------------------------------
-      # 6. Configure Bitbucket authentication
+      # 5. Create working directories
       # --------------------------------------------------
-      - name: Configure Bitbucket authentication
+      - name: Create working directories
         shell: bash
-        env:
-          BBS_USERNAME: ${{ vars.BBS_USERNAME }}
-          BBS_PAT: ${{ secrets.BBS_PAT }}
         run: |
           set -euo pipefail
 
-          if [[ -z "${BBS_PAT:-}" ]]; then
-            echo "::error::BBS_PAT is not configured."
-            exit 1
-          fi
+          WORK_ROOT="$RUNNER_TEMP/bbs-large-file-scan"
+          CLONE_ROOT="$WORK_ROOT/repositories"
+          REPORT_ROOT="$GITHUB_WORKSPACE/large-file-reports"
 
-          if [[ -z "${BBS_USERNAME:-}" ]]; then
-            echo "::error::BBS_USERNAME is not configured."
-            exit 1
-          fi
+          mkdir -p "$CLONE_ROOT"
+          mkdir -p "$REPORT_ROOT"
 
-          ASKPASS="$RUNNER_TEMP/bbs-askpass.sh"
-
-          cat > "$ASKPASS" <<'EOF'
-          #!/usr/bin/env bash
-          case "$1" in
-            *Username*) printf '%s\n' "$BBS_USERNAME" ;;
-            *Password*) printf '%s\n' "$BBS_PAT" ;;
-            *) printf '\n' ;;
-          esac
-          EOF
-
-          chmod 700 "$ASKPASS"
-
-          echo "GIT_ASKPASS=$ASKPASS" >> "$GITHUB_ENV"
-          echo "GIT_TERMINAL_PROMPT=0" >> "$GITHUB_ENV"
-
-          echo "Bitbucket authentication configured."
+          echo "WORK_ROOT=$WORK_ROOT" >> "$GITHUB_ENV"
+          echo "CLONE_ROOT=$CLONE_ROOT" >> "$GITHUB_ENV"
+          echo "REPORT_ROOT=$REPORT_ROOT" >> "$GITHUB_ENV"
 
       # --------------------------------------------------
-      # 7. Scan repositories
+      # 6. Scan Bitbucket repositories
       # --------------------------------------------------
-      - name: Scan repositories for files larger than threshold
+      - name: Scan repositories for large files
         id: scan
         shell: bash
-        env:
-          BBS_PAT: ${{ secrets.BBS_PAT }}
         run: |
           set -euo pipefail
 
-          WORK_DIR="$RUNNER_TEMP/bbs-large-file-scan"
-          REPO_DIR="$WORK_DIR/repositories"
-          REPORT_DIR="$GITHUB_WORKSPACE/large-file-reports"
+          THRESHOLD_BYTES=$((THRESHOLD_MB * 1024 * 1024))
+          MIN_FREE_BYTES=$((MIN_FREE_DISK_GB * 1024 * 1024 * 1024))
 
-          mkdir -p "$REPO_DIR" "$REPORT_DIR"
+          REPORT_CSV="$REPORT_ROOT/large-files.csv"
+          SIZER_DIR="$REPORT_ROOT/git-sizer"
 
-          SUMMARY_CSV="$REPORT_DIR/large_files_over_threshold.csv"
+          mkdir -p "$SIZER_DIR"
 
-          echo "project_key,repository,file_path,size_bytes,size_mb,object_id" > "$SUMMARY_CSV"
-
-          THRESHOLD_BYTES=$(( THRESHOLD_MB * 1024 * 1024 ))
-
-          echo "File size threshold: ${THRESHOLD_MB} MB"
-          echo "Threshold in bytes: ${THRESHOLD_BYTES}"
-
-          python3 - "$GITHUB_WORKSPACE/${CSV_FILE}" <<'PY' > "$WORK_DIR/repos.tsv"
-          import csv
-          import sys
-
-          csv_file = sys.argv[1]
-
-          with open(csv_file, encoding="utf-8-sig", newline="") as f:
-              reader = csv.DictReader(f)
-
-              required = {"project-key", "repo"}
-              headers = set(reader.fieldnames or [])
-
-              missing = required - headers
-              if missing:
-                  raise SystemExit(
-                      "Missing required CSV columns: " + ", ".join(sorted(missing))
-                  )
-
-              for row in reader:
-                  project = (row.get("project-key") or "").strip()
-                  repo = (row.get("repo") or "").strip()
-
-                  if project and repo:
-                      print(f"{project}\t{repo}")
-          PY
+          # CSV report header
+          echo "project_key,repository,file_path,size_bytes,size_mb,object_id" > "$REPORT_CSV"
 
           TOTAL=0
           SUCCESS=0
@@ -244,6 +192,168 @@ jobs:
           REPOS_WITH_LARGE_FILES=0
           TOTAL_LARGE_FILES=0
 
+          ACTIVE_CLONE_DIR=""
+
+          # ------------------------------------------------
+          # Cleanup function
+          # ------------------------------------------------
+          cleanup_clone() {
+            if [[ -n "${ACTIVE_CLONE_DIR:-}" && -d "$ACTIVE_CLONE_DIR" ]]; then
+              echo "Deleting cloned repository: $ACTIVE_CLONE_DIR"
+              rm -rf -- "$ACTIVE_CLONE_DIR"
+              echo "Clone cleanup completed."
+            fi
+
+            ACTIVE_CLONE_DIR=""
+          }
+
+          # Always clean up an active clone when this
+          # shell exits, including unexpected failures.
+          trap cleanup_clone EXIT
+
+          # ------------------------------------------------
+          # Bitbucket authentication
+          # ------------------------------------------------
+          ASKPASS_FILE="$WORK_ROOT/bbs-askpass.sh"
+
+          cat > "$ASKPASS_FILE" <<'ASKPASS'
+          #!/usr/bin/env bash
+          case "$1" in
+            *Username*) printf '%s' "$BBS_USERNAME" ;;
+            *Password*) printf '%s' "$BBS_PAT" ;;
+            *) exit 1 ;;
+          esac
+          ASKPASS
+
+          chmod 700 "$ASKPASS_FILE"
+
+          export GIT_ASKPASS="$ASKPASS_FILE"
+          export GIT_TERMINAL_PROMPT=0
+
+          # ------------------------------------------------
+          # Convert CSV to TSV safely
+          # ------------------------------------------------
+          python3 - "$GITHUB_WORKSPACE/$CSV_FILE" "$WORK_ROOT/repos.tsv" <<'PY'
+          import csv
+          import sys
+
+          source, destination = sys.argv[1:3]
+
+          with open(source, newline="", encoding="utf-8-sig") as f:
+              reader = csv.DictReader(f)
+
+              if not reader.fieldnames:
+                  raise SystemExit("CSV file has no header.")
+
+              required = {"project-key", "repo"}
+              missing = required - set(reader.fieldnames)
+
+              if missing:
+                  raise SystemExit(
+                      "Missing required CSV columns: " + ", ".join(sorted(missing))
+                  )
+
+              with open(destination, "w", encoding="utf-8") as out:
+                  for row in reader:
+                      project = (row.get("project-key") or "").strip()
+                      repo = (row.get("repo") or "").strip()
+
+                      if not project or not repo:
+                          continue
+
+                      if "\t" in project or "\n" in project or "\t" in repo or "\n" in repo:
+                          raise SystemExit("Project key or repository contains an unsupported tab/newline.")
+
+                      out.write(f"{project}\t{repo}\n")
+          PY
+
+          # ------------------------------------------------
+          # Python script to identify large Git blobs
+          # ------------------------------------------------
+          cat > "$WORK_ROOT/scan_blobs.py" <<'PY'
+          import csv
+          import subprocess
+          import sys
+
+          repo_dir, report_csv, threshold = sys.argv[1:4]
+          threshold = int(threshold)
+
+          def git(*args, input_data=None):
+              return subprocess.run(
+                  ["git", "-C", repo_dir, *args],
+                  input=input_data,
+                  text=True,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+                  check=True
+              ).stdout
+
+          # Get all objects reachable from advertised refs.
+          object_paths = {}
+
+          output = git("rev-list", "--objects", "--all")
+
+          for line in output.splitlines():
+              parts = line.split(" ", 1)
+              oid = parts[0]
+              path = parts[1] if len(parts) > 1 else ""
+
+              if oid not in object_paths:
+                  object_paths[oid] = path
+
+          object_ids = list(object_paths.keys())
+
+          count = 0
+
+          with open(report_csv, "a", newline="", encoding="utf-8") as f:
+              writer = csv.writer(f)
+
+              # Process objects in batches to avoid excessive memory use.
+              batch_size = 5000
+
+              for start in range(0, len(object_ids), batch_size):
+                  batch = object_ids[start:start + batch_size]
+                  input_data = "".join(oid + "\n" for oid in batch)
+
+                  result = git(
+                      "cat-file",
+                      "--batch-check=%(objectname) %(objecttype) %(objectsize)",
+                      input_data=input_data
+                  )
+
+                  for line in result.splitlines():
+                      parts = line.split()
+
+                      if len(parts) != 3:
+                          continue
+
+                      oid, object_type, size_text = parts
+
+                      if object_type != "blob":
+                          continue
+
+                      size = int(size_text)
+
+                      if size > threshold:
+                          path = object_paths.get(oid, "")
+
+                          writer.writerow([
+                              sys.argv[4],
+                              sys.argv[5],
+                              path,
+                              size,
+                              round(size / (1024 * 1024), 2),
+                              oid
+                          ])
+
+                          count += 1
+
+          print(count)
+          PY
+
+          # ------------------------------------------------
+          # Process repositories sequentially
+          # ------------------------------------------------
           while IFS=$'\t' read -r PROJECT_KEY REPO_NAME; do
 
             [[ -z "$PROJECT_KEY" || -z "$REPO_NAME" ]] && continue
@@ -252,148 +362,128 @@ jobs:
 
             echo ""
             echo "================================================"
-            echo "Scanning: ${PROJECT_KEY}/${REPO_NAME}"
+            echo "Scanning: $PROJECT_KEY/$REPO_NAME"
             echo "================================================"
 
-            CLONE_DIR="$REPO_DIR/${PROJECT_KEY}_${REPO_NAME}.git"
+            # Check available disk space before cloning.
+            AVAILABLE_BYTES=$(df -PB1 "$RUNNER_TEMP" | awk 'NR==2 {print $4}')
 
-            CLONE_URL="${BBS_BASE_URL}/scm/${PROJECT_KEY}/${REPO_NAME}.git"
+            echo "Available disk space: $((AVAILABLE_BYTES / 1024 / 1024 / 1024)) GB"
 
-            if ! git clone --mirror "$CLONE_URL" "$CLONE_DIR"; then
-              echo "::warning::Failed to clone ${PROJECT_KEY}/${REPO_NAME}"
+            if (( AVAILABLE_BYTES < MIN_FREE_BYTES )); then
+              echo "::warning::Insufficient disk space. Skipping $PROJECT_KEY/$REPO_NAME"
+
               FAILED=$((FAILED + 1))
               continue
             fi
 
-            SUCCESS=$((SUCCESS + 1))
+            # Prepare clone directory.
+            CLONE_DIR="$CLONE_ROOT/${PROJECT_KEY}_${REPO_NAME}"
 
-            echo "Running git-sizer..."
+            ACTIVE_CLONE_DIR="$CLONE_DIR"
 
-            git-sizer --verbose "$CLONE_DIR" \
-              > "$REPORT_DIR/${PROJECT_KEY}_${REPO_NAME}_git-sizer.txt" 2>&1 || true
+            rm -rf -- "$CLONE_DIR"
 
-            echo "Identifying blobs larger than ${THRESHOLD_MB} MB..."
+            BBS_URL="${BBS_BASE_URL%/}/scm/${PROJECT_KEY}/${REPO_NAME}.git"
 
-            REPO_LARGE_COUNT=0
+            # Clone repository.
+            echo "Cloning Bitbucket repository..."
 
-            # Enumerate objects reachable from all refs and identify blob sizes.
-            git --git-dir="$CLONE_DIR" rev-list \
-              --objects --all |
-            git --git-dir="$CLONE_DIR" cat-file \
-              --batch-check='%(objectname) %(objecttype) %(objectsize) %(rest)' |
-            while IFS= read -r OBJECT_LINE; do
+            if ! git clone --mirror "$BBS_URL" "$CLONE_DIR"; then
+              echo "::warning::Clone failed for $PROJECT_KEY/$REPO_NAME"
 
-              read -r OBJECT_ID OBJECT_TYPE OBJECT_SIZE FILE_PATH <<< "$OBJECT_LINE"
-
-              [[ "$OBJECT_TYPE" != "blob" ]] && continue
-              [[ "$OBJECT_SIZE" =~ ^[0-9]+$ ]] || continue
-
-              if (( OBJECT_SIZE > THRESHOLD_BYTES )); then
-
-                SIZE_MB=$(awk -v size="$OBJECT_SIZE" \
-                  'BEGIN { printf "%.2f", size / 1024 / 1024 }')
-
-                # Use Python CSV writer to safely quote file paths.
-                python3 - "$SUMMARY_CSV" "$PROJECT_KEY" "$REPO_NAME" \
-                  "$FILE_PATH" "$OBJECT_SIZE" "$SIZE_MB" "$OBJECT_ID" <<'PY'
-          import csv
-          import sys
-
-          output, project, repo, path, size, size_mb, oid = sys.argv[1:]
-
-          with open(output, "a", newline="", encoding="utf-8") as f:
-              writer = csv.writer(f)
-              writer.writerow([
-                  project, repo, path, size, size_mb, oid
-              ])
-          PY
-
-                echo "LARGE FILE FOUND: ${FILE_PATH} (${SIZE_MB} MB)"
-
-              fi
-
-            done
-
-            # Count matching rows for this repository.
-            REPO_LARGE_COUNT=$(python3 - "$SUMMARY_CSV" "$PROJECT_KEY" "$REPO_NAME" <<'PY'
-          import csv
-          import sys
-
-          filename, project, repo = sys.argv[1:]
-
-          with open(filename, newline="", encoding="utf-8") as f:
-              rows = csv.DictReader(f)
-              print(sum(
-                  1 for row in rows
-                  if row["project_key"] == project
-                  and row["repository"] == repo
-              ))
-          PY
-            )
-
-            if (( REPO_LARGE_COUNT > 0 )); then
-              REPOS_WITH_LARGE_FILES=$((REPOS_WITH_LARGE_FILES + 1))
-              TOTAL_LARGE_FILES=$((TOTAL_LARGE_FILES + REPO_LARGE_COUNT))
+              FAILED=$((FAILED + 1))
+              cleanup_clone
+              continue
             fi
 
-            echo "Large files found in ${PROJECT_KEY}/${REPO_NAME}: ${REPO_LARGE_COUNT}"
+            echo "Clone completed successfully."
 
-            rm -rf "$CLONE_DIR"
+            # Run git-sizer.
+            echo "Running git-sizer..."
 
-          done < "$WORK_DIR/repos.tsv"
+            SAFE_NAME="${PROJECT_KEY}_${REPO_NAME}"
+            SAFE_NAME="${SAFE_NAME//[^a-zA-Z0-9_.-]/_}"
 
+            if ! git-sizer --verbose "$CLONE_DIR" \
+              > "$SIZER_DIR/${SAFE_NAME}.txt" 2>&1; then
+
+              echo "::warning::git-sizer reported an error for $PROJECT_KEY/$REPO_NAME"
+            fi
+
+            # Identify blobs above threshold.
+            echo "Checking for files larger than ${THRESHOLD_MB} MiB..."
+
+            if LARGE_COUNT=$(python3 "$WORK_ROOT/scan_blobs.py" \
+              "$CLONE_DIR" \
+              "$REPORT_CSV" \
+              "$THRESHOLD_BYTES" \
+              "$PROJECT_KEY" \
+              "$REPO_NAME"); then
+
+              LARGE_COUNT="${LARGE_COUNT//[[:space:]]/}"
+
+              if ! [[ "$LARGE_COUNT" =~ ^[0-9]+$ ]]; then
+                echo "::error::Invalid large-file scan result."
+                FAILED=$((FAILED + 1))
+                cleanup_clone
+                continue
+              fi
+
+              echo "Large files found: $LARGE_COUNT"
+
+              if (( LARGE_COUNT > 0 )); then
+                REPOS_WITH_LARGE_FILES=$((REPOS_WITH_LARGE_FILES + 1))
+                TOTAL_LARGE_FILES=$((TOTAL_LARGE_FILES + LARGE_COUNT))
+              fi
+
+              SUCCESS=$((SUCCESS + 1))
+
+            else
+              echo "::warning::Blob scan failed for $PROJECT_KEY/$REPO_NAME"
+              FAILED=$((FAILED + 1))
+            fi
+
+            # ------------------------------------------------
+            # IMPORTANT: Delete clone after scanning
+            # ------------------------------------------------
+            cleanup_clone
+
+            echo "Completed: $PROJECT_KEY/$REPO_NAME"
+
+          done < "$WORK_ROOT/repos.tsv"
+
+          # ------------------------------------------------
+          # Final scan summary
+          # ------------------------------------------------
           echo ""
-          echo "=============================================="
-          echo "SCAN COMPLETED"
-          echo "=============================================="
-
+          echo "============================================"
+          echo "BITBUCKET LARGE FILE SCAN SUMMARY"
+          echo "============================================"
           echo "Total repositories: $TOTAL"
           echo "Successful scans: $SUCCESS"
-          echo "Failed scans: $FAILED"
+          echo "Failed/skipped scans: $FAILED"
           echo "Repositories with large files: $REPOS_WITH_LARGE_FILES"
           echo "Total files above threshold: $TOTAL_LARGE_FILES"
-
-          echo "total=$TOTAL" >> "$GITHUB_OUTPUT"
-          echo "success=$SUCCESS" >> "$GITHUB_OUTPUT"
-          echo "failed=$FAILED" >> "$GITHUB_OUTPUT"
-          echo "large_repos=$REPOS_WITH_LARGE_FILES" >> "$GITHUB_OUTPUT"
-          echo "large_files=$TOTAL_LARGE_FILES" >> "$GITHUB_OUTPUT"
-
-      # --------------------------------------------------
-      # 8. Generate GitHub Actions summary
-      # --------------------------------------------------
-      - name: Generate scan summary
-        if: always()
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          SUMMARY_CSV="$GITHUB_WORKSPACE/large-file-reports/large_files_over_threshold.csv"
+          echo "============================================"
 
           {
             echo "## Bitbucket Large File Scan Summary"
             echo ""
-            echo "- **Threshold:** Files larger than ${THRESHOLD_MB} MB"
-            echo "- **Total repositories:** ${{ steps.scan.outputs.total || '0' }}"
-            echo "- **Successful scans:** ${{ steps.scan.outputs.success || '0' }}"
-            echo "- **Failed scans:** ${{ steps.scan.outputs.failed || '0' }}"
-            echo "- **Repositories with large files:** ${{ steps.scan.outputs.large_repos || '0' }}"
-            echo "- **Total matching files:** ${{ steps.scan.outputs.large_files || '0' }}"
+            echo "- **Threshold:** Greater than ${THRESHOLD_MB} MiB"
+            echo "- **Total repositories:** $TOTAL"
+            echo "- **Successful scans:** $SUCCESS"
+            echo "- **Failed/skipped scans:** $FAILED"
+            echo "- **Repositories with large files:** $REPOS_WITH_LARGE_FILES"
+            echo "- **Total files above threshold:** $TOTAL_LARGE_FILES"
             echo ""
+            echo "### Files larger than ${THRESHOLD_MB} MiB"
+            echo ""
+            if (( TOTAL_LARGE_FILES > 0 )); then
+              echo "| Project | Repository | File | Size (MB) | Object ID |"
+              echo "|---|---|---|---:|---|"
 
-            if [[ -f "$SUMMARY_CSV" ]]; then
-
-              COUNT=$(awk 'END { print NR-1 }' "$SUMMARY_CSV")
-
-              if [[ "$COUNT" -eq 0 ]]; then
-                echo "No files larger than ${THRESHOLD_MB} MB were found."
-              else
-                echo "### Files larger than ${THRESHOLD_MB} MB"
-                echo ""
-                echo "| Project | Repository | File Path | Size (MB) |"
-                echo "|---|---|---|---|"
-
-                python3 - "$SUMMARY_CSV" <<'PY'
+              python3 - "$REPORT_CSV" <<'PY'
           import csv
           import sys
 
@@ -401,24 +491,64 @@ jobs:
               for row in csv.DictReader(f):
                   path = row["file_path"].replace("|", "\\|")
                   print(
-                      f'| {row["project_key"]} '
-                      f'| {row["repository"]} '
+                      f'| `{row["project_key"]}` '
+                      f'| `{row["repository"]}` '
                       f'| `{path}` '
-                      f'| {row["size_mb"]} |'
+                      f'| {row["size_mb"]} '
+                      f'| `{row["object_id"]}` |'
                   )
           PY
-              fi
+            else
+              echo "No files larger than ${THRESHOLD_MB} MiB were found."
             fi
+            echo ""
+            echo "Repository clones were deleted after each scan."
           } >> "$GITHUB_STEP_SUMMARY"
 
+          # Export counts for workflow outputs.
+          {
+            echo "total=$TOTAL"
+            echo "success=$SUCCESS"
+            echo "failed=$FAILED"
+            echo "large_repos=$REPOS_WITH_LARGE_FILES"
+            echo "large_files=$TOTAL_LARGE_FILES"
+          } >> "$GITHUB_OUTPUT"
+
       # --------------------------------------------------
-      # 9. Upload report artifacts
+      # 7. Final cleanup (even if scan step fails)
       # --------------------------------------------------
-      - name: Upload large file scan reports
+      - name: Final cleanup of temporary clones
+        if: always()
+        shell: bash
+        run: |
+          set +e
+
+          echo "Performing final cleanup..."
+
+          rm -rf -- "$RUNNER_TEMP/bbs-large-file-scan/repositories"
+          rm -f -- "$RUNNER_TEMP/bbs-large-file-scan/bbs-askpass.sh"
+
+          echo "Temporary repository clones and authentication helper cleaned up."
+
+      # --------------------------------------------------
+      # 8. Upload reports
+      # --------------------------------------------------
+      - name: Upload large file reports
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: bitbucket-large-file-scan-${{ github.run_id }}
-          path: large-file-reports/
+          name: bitbucket-large-file-report-${{ github.run_id }}
+          path: |
+            large-file-reports/
           retention-days: 30
           if-no-files-found: warn
+
+      # --------------------------------------------------
+      # 9. Final result
+      # --------------------------------------------------
+      - name: Display final result
+        if: always()
+        shell: bash
+        run: |
+          echo "Large file scan workflow completed."
+          echo "Reports are available in the GitHub Actions artifacts."
