@@ -1,4 +1,3 @@
 project-key,project-name,repo,github_org,github_repo,gh_repo_visibility
-BBSMIG,bbs-migration-demo,Maven Hello World,BB2GH-MIGRATION,calotracker_bbs-12a,private
-BBSMIG,bbs-migration-demo,solid-api,BB2GH-MIGRATION,solid-api_bbs-12a,private
-BBSMIG,bbs-migration-demo,test-repo,BB2GH-MIGRATION,test-repo-large,private
+LFT,large-file-test,large-history-test-repo,BB2GH-MIGRATION,large-history-test-repo1,private
+LFT,large-file-test,test-repo,BB2GH-MIGRATION,gh30-lab81,private
