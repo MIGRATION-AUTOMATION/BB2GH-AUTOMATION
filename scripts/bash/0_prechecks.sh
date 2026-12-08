@@ -2,19 +2,28 @@
 set -euo pipefail
 
 # Usage:
-#   ./0_prechecks.sh [-c repos.csv] [-o output.csv]
+#   ./0_prechecks.sh [-c repos.csv] [-o output.csv] [-p "KEY1,KEY2"]
 #
-# CSV columns required: project-key, project-name, repo, github_org, github_repo, gh_repo_visibility
+# CSV columns checked (if -c/repos.csv is present and valid): project-key, project-name, repo
+# If the CSV is missing/empty/invalid, projects & repos are auto-discovered from Bitbucket instead,
+# optionally scoped to specific project keys with -p "KEY1,KEY2".
 # Env: BBS_BASE_URL + (BBS_PAT or BBS_USERNAME+BBS_PASSWORD with BBS_AUTH_TYPE=Basic)
+#
+# Output (next to -o, default current directory):
+#   bbs_pr_validation_output-<ts>.csv  one row per repo (open PR count, readiness, link to its PR list)
+#   bbs_open_prs-<ts>.csv / .md        one row per open PR: id, title, state, source -> target branch,
+#                                      author, approvals, created/updated, URL (only when open PRs exist)
 
 CSV_PATH="repos.csv"
 OUTPUT_PATH=""
+PROJECT_KEYS_CSV=""
 
-while getopts ":c:o:" opt; do
+while getopts ":c:o:p:" opt; do
   case "$opt" in
     c) CSV_PATH="$OPTARG" ;;
     o) OUTPUT_PATH="$OPTARG" ;;
-    *) echo "Usage: $0 [-c repos.csv] [-o output.csv]" >&2; exit 1 ;;
+    p) PROJECT_KEYS_CSV="$OPTARG" ;;
+    *) echo "Usage: $0 [-c repos.csv] [-o output.csv] [-p KEY1,KEY2]" >&2; exit 1 ;;
   esac
 done
 
@@ -127,12 +136,18 @@ fi
 
 timestamp="$(date +'%Y%m%d-%H%M%S')"
 OUTPUT_CSV="${OUTPUT_PATH:-bbs_pr_validation_output-${timestamp}.csv}"
+# Open-PR details (one row per PR) are written next to the main output CSV.
+PR_DETAILS_CSV="$(dirname "$OUTPUT_CSV")/bbs_open_prs-${timestamp}.csv"
+PR_DETAILS_MD="$(dirname "$OUTPUT_CSV")/bbs_open_prs-${timestamp}.md"
 
 # Ensure temp files are cleaned up on any exit
 rows_tmp=""
 ready_tmp=""
 results_tmp=""
-trap 'rm -f "${rows_tmp:-}" "${ready_tmp:-}" "${results_tmp:-}"' EXIT
+prs_tmp=""
+trap 'rm -f "${rows_tmp:-}" "${ready_tmp:-}" "${results_tmp:-}" "${prs_tmp:-}"' EXIT
+
+IFS=',' read -r -a PROJECT_KEYS <<< "${PROJECT_KEYS_CSV:-}"
 
 declare -A SLUG_CACHE=()
 
@@ -203,14 +218,96 @@ resolve_repo_slug() {
   return 0
 }
 
-get_open_pr_count() {
-  local projectKey="$1" repoSlug="$2"
-  # Use limit=1 and read the top-level .size — a single call gives the full count
-  local resp encProjectKey encRepoSlug
-  encProjectKey="$(urlencode "$projectKey")"
-  encRepoSlug="$(urlencode "$repoSlug")"
-  resp="$(curl_json "${BASE_URL}/rest/api/1.0/projects/${encProjectKey}/repos/${encRepoSlug}/pull-requests?state=OPEN&limit=1")" || { echo "ERROR"; return; }
-  echo "$resp" | jq -r '.size // 0' 2>/dev/null || echo "ERROR"
+discover_projects() {
+  local start=0 vals isLast nextStart
+  local results=()
+  while :; do
+    resp="$(curl_json "${BASE_URL}/rest/api/1.0/projects?limit=100&start=${start}")"
+    vals="$(echo "$resp" | jq -r '.values[]?.key')"
+    [[ -n "$vals" ]] && results+=($(echo "$vals"))
+    isLast="$(echo "$resp" | jq -r '.isLastPage')"
+    nextStart="$(echo "$resp" | jq -r '.nextPageStart // empty')"
+    [[ "$isLast" == "true" ]] && break
+    [[ -z "$nextStart" ]] && break
+    start="$nextStart"
+  done
+  printf "%s\n" "${results[@]}"
+}
+
+discover_repos_for_project() {
+  local projectKey="$1"
+  local start=0 encProjectKey; encProjectKey="$(urlencode "$projectKey")"
+  while :; do
+    resp="$(curl_json "${BASE_URL}/rest/api/1.0/projects/${encProjectKey}/repos?limit=100&start=${start}")"
+    echo "$resp" | jq -r '.values[]? | @base64' | while read -r row; do
+      _jq() { echo "$row" | base64 --decode | jq -r "$1"; }
+      printf "%s,%s,%s\n" "$(_jq '.project.name')" "$(_jq '.slug')" "$(_jq '.archived')"
+    done
+    isLast="$(echo "$resp" | jq -r '.isLastPage')"
+    nextStart="$(echo "$resp" | jq -r '.nextPageStart // empty')"
+    [[ "$isLast" == "true" ]] && break
+    [[ -z "$nextStart" ]] && break
+    start="$nextStart"
+  done
+}
+
+# Fetch every OPEN pull request of a repo. Appends one compact JSON object per PR to $3
+# and prints the PR count, or "ERROR" if any page fails (non-2xx HTTP status or bad JSON).
+get_open_prs() {
+  local projectKey="$1" repoSlug="$2" out="$3"
+  local start=0 total=0 encProjectKey encRepoSlug body status cnt isLast nextStart
+  encProjectKey="$(urlencode "$projectKey")"; encRepoSlug="$(urlencode "$repoSlug")"
+  body="$(mktemp)"
+  while :; do
+    status="$(curl "${CURL_OPTS[@]}" -o "$body" -w '%{http_code}' -H "$(auth_header)" \
+      "${BASE_URL}/rest/api/1.0/projects/${encProjectKey}/repos/${encRepoSlug}/pull-requests?state=OPEN&limit=100&start=${start}" 2>/dev/null || echo 000)"
+    if [[ ! "$status" =~ ^2[0-9][0-9]$ ]]; then
+      echo "[ERROR] ${projectKey}/${repoSlug}: pull-requests API returned HTTP ${status}: $(head -c 300 "$body" 2>/dev/null)" >&2
+      rm -f "$body"; echo "ERROR"; return
+    fi
+    cnt="$(jq '.values | length' < "$body" 2>/dev/null || true)"
+    [[ "$cnt" =~ ^[0-9]+$ ]] || { rm -f "$body"; echo "ERROR"; return; }
+    jq -c '.values[]' < "$body" >> "$out"
+    total=$(( total + cnt ))
+    isLast="$(jq -r '.isLastPage' < "$body")"
+    nextStart="$(jq -r '.nextPageStart // empty' < "$body")"
+    [[ "$isLast" == "true" ]] && break
+    [[ -z "$nextStart" ]] && break
+    start="$nextStart"
+  done
+  rm -f "$body"
+  echo "$total"
+}
+
+# jq program: one PR (Bitbucket REST object) -> flat record used for the CSV, Markdown and console.
+PR_FIELDS_JQ='
+  def ts: if . == null then "" else (. / 1000 | floor | strftime("%Y-%m-%d %H:%M UTC")) end;
+  {
+    id: .id,
+    title: (.title // ""),
+    state: ((.state // "OPEN") + (if .draft == true then " (draft)" else "" end)),
+    source: (.fromRef.displayId // .fromRef.id // ""),
+    target: (.toRef.displayId // .toRef.id // ""),
+    author: (.author.user.displayName // .author.user.name // ""),
+    approvals: "\([.reviewers[]? | select(.approved == true)] | length)/\([.reviewers[]?] | length)",
+    created: (.createdDate | ts),
+    updated: (.updatedDate | ts),
+    url: (.links.self[0].href // "\($base)/projects/\($pk)/repos/\($rs)/pull-requests/\(.id)")
+  }'
+
+# Write the open-PR detail files for one repo from its JSON lines file.
+record_open_prs() {
+  local projectKey="$1" repoSlug="$2" json="$3"
+  [[ -s "$json" ]] || return 0
+  jq -r --arg pk "$projectKey" --arg rs "$repoSlug" --arg base "$BASE_URL" \
+    "${PR_FIELDS_JQ} | [\$pk, \$rs, .id, .title, .state, .source, .target, .author, .approvals, .created, .updated, .url] | @csv" \
+    < "$json" >> "$PR_DETAILS_CSV"
+  jq -r --arg pk "$projectKey" --arg rs "$repoSlug" --arg base "$BASE_URL" \
+    "${PR_FIELDS_JQ} | \"| \`\(\$pk)/\(\$rs)\` | [#\(.id)](\(.url)) | \(.title | gsub(\"[|]\"; \"\\\\|\") | gsub(\"[\\r\\n]+\"; \" \")) | \(.state) | \`\(.source)\` → \`\(.target)\` | \(.author) | \(.approvals) | \(.updated) |\"" \
+    < "$json" >> "$PR_DETAILS_MD"
+  jq -r --arg pk "$projectKey" --arg rs "$repoSlug" --arg base "$BASE_URL" \
+    "${PR_FIELDS_JQ} | \"       #\(.id) [\(.state)] \(.title)\n          \(.source) -> \(.target) | author: \(.author) | approvals: \(.approvals) | updated: \(.updated)\n          \(.url)\"" \
+    < "$json"
 }
 
 LARGE_FILE_REPORT="large_files_report-${timestamp}.csv"
@@ -293,34 +390,52 @@ echo ""
 echo " Bitbucket Readiness Check (Open PRs only) "
 echo "============================================"
 
-# Validate CSV input — fail fast if missing, empty, or wrong header
-if [[ ! -f "$CSV_PATH" ]]; then
-  echo "[ERROR] CSV file not found: ${CSV_PATH}" >&2
-  echo "[INFO]  Provide a CSV via -c or ensure repos.csv exists in the working directory." >&2
-  exit 1
+rows_tmp="$(mktemp)"
+if [[ -f "$CSV_PATH" && -s "$CSV_PATH" ]]; then
+  header="$(head -n1 "$CSV_PATH")"
+  for required_col in "project-key" "project-name" "repo"; do
+    if ! echo "$header" | grep -q "$required_col"; then
+      echo "[ERROR] CSV is missing required column '${required_col}': ${CSV_PATH}" >&2
+      exit 1
+    fi
+  done
+  # Strip stray quotes, keep project-key,project-name,repo; is_archived is unknown for CSV rows
+  # (column 4 of repos.csv is github_org, not an archived flag).
+  sed 's/"//g' "$CSV_PATH" | tr -d '\r' | tail -n +2 | awk -F',' '{ print $1 "," $2 "," $3 "," }' > "$rows_tmp"
+else
+  echo "[INFO] CSV not found or empty (${CSV_PATH}) - auto-discovering projects & repos from Bitbucket."
 fi
-if [[ ! -s "$CSV_PATH" ]]; then
-  echo "[ERROR] CSV file is empty: ${CSV_PATH}" >&2
-  exit 1
-fi
-header="$(head -n1 "$CSV_PATH")"
-for required_col in "project-key" "project-name" "repo"; do
-  if ! echo "$header" | grep -q "$required_col"; then
-    echo "[ERROR] CSV is missing required column '${required_col}': ${CSV_PATH}" >&2
+
+if [[ ! -s "$rows_tmp" ]]; then
+  echo "[INFO] Auto-discovering projects & repos..."
+  projects=($(discover_projects))
+  for pk in "${projects[@]}"; do
+    if [[ "${#PROJECT_KEYS[@]}" -gt 0 ]]; then
+      match=false
+      for filter in "${PROJECT_KEYS[@]}"; do [[ "$pk" == "$filter" ]] && match=true; done
+      [[ "$match" == "false" ]] && continue
+    fi
+    discover_repos_for_project "$pk" | while IFS=',' read -r pname rslug archived; do
+      printf "%s,%s,%s,%s\n" "$pk" "$pname" "$rslug" "$archived" >> "$rows_tmp"
+    done
+  done
+  if [[ ! -s "$rows_tmp" ]]; then
+    echo "[ERROR] Auto-discovery found no projects/repos (check BBS_BASE_URL, credentials, and any -p filter)." >&2
     exit 1
   fi
-done
-
-rows_tmp="$(mktemp)"
-# Strip stray quotes then copy data rows into temp file
-sed 's/"//g' "$CSV_PATH" | tail -n +2 > "$rows_tmp"
+fi
 
 scan_large_files
 
 # Process
 ready_tmp="$(mktemp)"
 results_tmp="$(mktemp)"
-echo "project_key,project_name,repo_slug,is_archived,open_pr_count,warnings,ready_to_migrate,has_large_files" > "$results_tmp"
+echo "project_key,project_name,repo_slug,is_archived,open_pr_count,warnings,ready_to_migrate,has_large_files,open_prs_url" > "$results_tmp"
+echo "project_key,repo_slug,pr_id,title,state,source_branch,target_branch,author,approvals,created,updated,url" > "$PR_DETAILS_CSV"
+{
+  echo "| Repo | PR | Title | State | Source → Target | Author | Approvals | Updated |"
+  echo "|-|-|-|-|-|-|-|-|"
+} > "$PR_DETAILS_MD"
 
 total_open_prs=0
 pr_check_failed=false
@@ -329,19 +444,23 @@ while IFS=',' read -r projKey projName repoSlug isArchived _rest; do
     continue
   fi
   repoSlug="$(resolve_repo_slug "$projKey" "$repoSlug")"
-  openPrs="$(get_open_pr_count "$projKey" "$repoSlug")"
+  prListUrl="${BASE_URL}/projects/$(urlencode "$projKey")/repos/$(urlencode "$repoSlug")/pull-requests"
+  prs_tmp="$(mktemp)"
+  openPrs="$(get_open_prs "$projKey" "$repoSlug" "$prs_tmp")"
   if [[ "$openPrs" == "ERROR" || ! "$openPrs" =~ ^[0-9]+$ ]]; then
     pr_check_failed=true
     echo "[ERROR] ${projKey}/${repoSlug}: failed to query open PRs (API error)"
-    printf "%s,%s,%s,%s,%s,%s,%s,%s\n" \
-      "$projKey" "$projName" "$repoSlug" "${isArchived:-false}" "ERROR" "API_FAILURE" "false" "false" >> "$results_tmp"
+    printf "%s,%s,%s,%s,%s,%s,%s,%s,%s\n" \
+      "$projKey" "$projName" "$repoSlug" "${isArchived:-false}" "ERROR" "API_FAILURE" "false" "false" "$prListUrl" >> "$results_tmp"
+    rm -f "$prs_tmp"
     continue
   fi
   total_open_prs=$(( total_open_prs + openPrs ))
   warns=""
   if (( openPrs > 0 )); then
     warns="OPEN_PRS"
-    echo "[INFO] ${projKey}/${repoSlug} PRs(Open): ${openPrs} - informational only, repo is still migrated"
+    echo "[INFO] ${projKey}/${repoSlug} PRs(Open): ${openPrs} - informational only, repo is still migrated (PRs are not migrated)"
+    record_open_prs "$projKey" "$repoSlug" "$prs_tmp"
   else
     echo "[OK] ${projKey}/${repoSlug} PRs(Open): ${openPrs}"
   fi
@@ -358,12 +477,18 @@ while IFS=',' read -r projKey projName repoSlug isArchived _rest; do
   if [[ "$ready" == true ]]; then
     echo "${projKey}/${repoSlug}" >> "$ready_tmp"
   fi
-  printf "%s,%s,%s,%s,%s,%s,%s,%s\n" \
-    "$projKey" "$projName" "$repoSlug" "${isArchived:-false}" "$openPrs" "$warns" "$ready" "$hasLarge" >> "$results_tmp"
+  printf "%s,%s,%s,%s,%s,%s,%s,%s,%s\n" \
+    "$projKey" "$projName" "$repoSlug" "${isArchived:-false}" "$openPrs" "$warns" "$ready" "$hasLarge" "$prListUrl" >> "$results_tmp"
+  rm -f "$prs_tmp"
 done < "$rows_tmp"
 
 mv "$results_tmp" "$OUTPUT_CSV"
 echo "[INFO] Wrote precheck CSV: $OUTPUT_CSV"
+if (( total_open_prs > 0 )); then
+  echo "[INFO] Wrote open-PR details: $PR_DETAILS_CSV (and $PR_DETAILS_MD)"
+else
+  rm -f "$PR_DETAILS_CSV" "$PR_DETAILS_MD"
+fi
 
 if [[ -s "$ready_tmp" ]]; then
   echo ""

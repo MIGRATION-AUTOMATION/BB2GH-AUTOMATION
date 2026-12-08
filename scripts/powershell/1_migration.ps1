@@ -169,6 +169,22 @@ if ([string]::IsNullOrEmpty($env:SSH_PRIVATE_KEY_PATH) -and [string]::IsNullOrEm
   exit 1
 }
 
+# Export archive cleanup: after a repo migrates successfully, its Bitbucket_export_<id>.tar is
+# deleted from <shared home>/data/migration/export on the Bitbucket host over SSH (same user,
+# key, port and host gh bbs2gh downloads it with). Failed and in-progress migrations are never
+# touched. BBS_CLEANUP_ARCHIVE=false keeps every archive.
+$CLEANUP_ARCHIVE = -not ($env:BBS_CLEANUP_ARCHIVE -match '^(?i:n|no|0|false)$')
+$ARCHIVE_SSH_HOST = if (-not [string]::IsNullOrEmpty($env:BBS_ARCHIVE_DOWNLOAD_HOST)) { $env:BBS_ARCHIVE_DOWNLOAD_HOST } else { ([Uri]$BBS_BASE_URL).Host }
+$ARCHIVE_SHARED_HOME = if ([string]::IsNullOrEmpty($BBS_SHARED_HOME)) { '/var/atlassian/application-data/bitbucket/shared' } else { $BBS_SHARED_HOME.Replace('\', '/').TrimEnd('/') }
+if ($CLEANUP_ARCHIVE) {
+  if (-not (Get-Command ssh -ErrorAction SilentlyContinue)) {
+    Write-Host "`e[33m[WARNING] ssh client not found - export archives will NOT be deleted from the Bitbucket host after migration.`e[0m"
+    $CLEANUP_ARCHIVE = $false
+  } else {
+    Write-Host "`e[32m[OK] Export archives of successfully migrated repos will be deleted from $($env:SSH_USER)@${ARCHIVE_SSH_HOST}:<shared home>/data/migration/export (BBS_CLEANUP_ARCHIVE=false to keep them).`e[0m"
+  }
+}
+
 LogV "Using TARGET_API_URL=$TARGET_API_URL"
 
 # Storage auto-detection (AWS S3 / Azure / GitHub-owned)
@@ -317,6 +333,7 @@ $QUEUE = New-Object System.Collections.Generic.List[string]
 $MIGRATED = New-Object System.Collections.Generic.List[string]
 $FAILED = New-Object System.Collections.Generic.List[string]
 $SKIPPED_LARGE = New-Object System.Collections.Generic.List[string]
+$SKIPPED_LFS = New-Object System.Collections.Generic.List[string]
 
 $MIGRATE_LARGE_FILE_REPOS_FLAG = ($env:MIGRATE_LARGE_FILE_REPOS -match '^(?i:y|yes|true|1)$')
 $LARGE_FILE_SKIP = @{}
@@ -338,13 +355,21 @@ function Load-LargeFileSkipList {
   if ([string]::IsNullOrEmpty($f) -or -not (Test-Path -LiteralPath $f)) {
     return
   }
-  foreach ($line in (Get-Content -LiteralPath $f)) {
+  $lines = @(Get-Content -LiteralPath $f)
+  $pkIdx = 0; $rsIdx = 1
+  if ($lines.Count -gt 0) {
+    $hdr = Parse-CsvLine ($lines[0] -replace "^$([char]0xFEFF)", '')
+    $hdr = @($hdr | ForEach-Object { (Strip-Quotes $_).Trim() })
+    if ($hdr -contains 'project-key') { $pkIdx = [array]::IndexOf($hdr, 'project-key') }
+    if ($hdr -contains 'repo') { $rsIdx = [array]::IndexOf($hdr, 'repo') }
+  }
+  foreach ($line in $lines) {
     if ([string]::IsNullOrWhiteSpace($line)) { continue }
-    $p = $line.Split(',')
-    if ($p.Count -lt 2) { continue }
-    $pk = (Strip-Quotes $p[0]).Trim()
-    $rs = (Strip-Quotes $p[1]).Trim()
-    if ([string]::IsNullOrEmpty($pk) -or [string]::IsNullOrEmpty($rs) -or $pk -eq 'project_key') { continue }
+    $p = Parse-CsvLine $line
+    if ($p.Count -le [Math]::Max($pkIdx, $rsIdx)) { continue }
+    $pk = (Strip-Quotes $p[$pkIdx]).Trim()
+    $rs = (Strip-Quotes $p[$rsIdx]).Trim()
+    if ([string]::IsNullOrEmpty($pk) -or [string]::IsNullOrEmpty($rs) -or $pk -eq 'project_key' -or $pk -eq 'project-key') { continue }
     $LARGE_FILE_SKIP["$pk/$rs"] = $true
   }
   if ($LARGE_FILE_SKIP.Count -gt 0) {
@@ -352,6 +377,34 @@ function Load-LargeFileSkipList {
   }
 }
 Load-LargeFileSkipList
+
+$LFS_SKIP = @{}
+if (-not [string]::IsNullOrEmpty($env:LFS_REPOS_CSV)) {
+  if (-not (Test-Path -LiteralPath $env:LFS_REPOS_CSV)) {
+    Write-Host "[ERROR] LFS_REPOS_CSV not found: $($env:LFS_REPOS_CSV)" -ForegroundColor Red
+    exit 1
+  }
+  $lfsLines = @(Get-Content -LiteralPath $env:LFS_REPOS_CSV)
+  $pkIdx = 0; $rsIdx = 1
+  if ($lfsLines.Count -gt 0) {
+    $hdr = Parse-CsvLine ($lfsLines[0] -replace "^$([char]0xFEFF)", '')
+    $hdr = @($hdr | ForEach-Object { (Strip-Quotes $_).Trim() })
+    if ($hdr -contains 'project-key') { $pkIdx = [array]::IndexOf($hdr, 'project-key') }
+    if ($hdr -contains 'repo') { $rsIdx = [array]::IndexOf($hdr, 'repo') }
+  }
+  foreach ($line in $lfsLines) {
+    if ([string]::IsNullOrWhiteSpace($line)) { continue }
+    $p = Parse-CsvLine $line
+    if ($p.Count -le [Math]::Max($pkIdx, $rsIdx)) { continue }
+    $pk = (Strip-Quotes $p[$pkIdx]).Trim()
+    $rs = (Strip-Quotes $p[$rsIdx]).Trim()
+    if ([string]::IsNullOrEmpty($pk) -or [string]::IsNullOrEmpty($rs) -or $pk -eq 'project_key' -or $pk -eq 'project-key') { continue }
+    $LFS_SKIP["$pk/$rs"] = $true
+  }
+  if ($LFS_SKIP.Count -gt 0) {
+    Write-Host "[WARNING] Git LFS skip-list loaded from $($env:LFS_REPOS_CSV): $($LFS_SKIP.Count) repo(s) will be skipped." -ForegroundColor Yellow
+  }
+}
 
 $script:BbsRestArgs = @{}
 if ($env:BBS_DISABLE_SSL_VERIFY -match '^(?i:y|yes|true|1)$') { $script:BbsRestArgs['SkipCertificateCheck'] = $true }
@@ -441,6 +494,12 @@ foreach ($line in (Get-Content -LiteralPath $CSV_PATH)) {
     continue
   }
 
+  if ($LFS_SKIP.ContainsKey("$projectKey/$repoSlug")) {
+    Write-Host "[WARNING] Skipping $projectKey/$repoSlug -> $github_org/${github_repo}: Git LFS repository listed in LFS_REPOS_CSV." -ForegroundColor Yellow
+    $SKIPPED_LFS.Add("$projectKey,$projectName,$repoSlug,$github_org,$github_repo,$gh_repo_visibility")
+    continue
+  }
+
   $QUEUE.Add("$projectKey,$projectName,$repoSlug,$github_org,$github_repo,$gh_repo_visibility")
 }
 
@@ -454,11 +513,18 @@ foreach ($item in $SKIPPED_LARGE) {
   $p = $item.Split(',',6)
   Append-Status-Row $p[0] $p[1] $p[2] $p[3] $p[4] $p[5] "Skipped - Large Files" ""
 }
+foreach ($item in $SKIPPED_LFS) {
+  $p = $item.Split(',',6)
+  Append-Status-Row $p[0] $p[1] $p[2] $p[3] $p[4] $p[5] "Skipped - Git LFS" ""
+}
 
 Write-Host "[INFO] Starting migration with $MAX_CONCURRENT concurrent jobs..."
 Write-Host "[INFO] Processing $($QUEUE.Count) repositories from: $CSV_PATH"
 if ($SKIPPED_LARGE.Count -gt 0) {
   Write-Host "[INFO] Skipping $($SKIPPED_LARGE.Count) repositories flagged with large files (deferred for Git LFS migration)."
+}
+if ($SKIPPED_LFS.Count -gt 0) {
+  Write-Host "[INFO] Skipping $($SKIPPED_LFS.Count) Git LFS repositories listed in LFS_REPOS_CSV."
 }
 Write-Host "[INFO] Initialized migration status output: $OUTPUT_CSV_PATH"
 
@@ -515,18 +581,56 @@ while (($QUEUE.Count -gt 0) -or ($JOB_JOBS.Keys.Count -gt 0)) {
 
     # Start background job (writes ONLY to log file and .result)
     $job = Start-Job -ScriptBlock {
-      param($projectKey,$projectName,$repoSlug,$github_org,$github_repo,$gh_repo_visibility,$log_file,$BBS_BASE_URL,$SSH_USER,$SSH_PRIVATE_KEY_PATH,$SSH_PRIVATE_KEY,$TARGET_API_URL,$STORAGE_ARGS,$SharedHome)
+      param($projectKey,$projectName,$repoSlug,$github_org,$github_repo,$gh_repo_visibility,$log_file,$BBS_BASE_URL,$SSH_USER,$SSH_PRIVATE_KEY_PATH,$SSH_PRIVATE_KEY,$TARGET_API_URL,$STORAGE_ARGS,$SharedHome,$CleanupArchive,$ArchiveSshHost,$ArchiveSharedHome)
 
-      function Resolve-KeyPath([string]$input, [string]$fallbackPath) {
-        if (-not [string]::IsNullOrEmpty($input) -and $input.Contains('BEGIN') -and $input.Contains('PRIVATE KEY')) {
-          $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("bbs2gh_sshkey_{0}.pem" -f (Get-Date -Format 'yyyyMMdd-HHmmssfff'))
-          Set-Content -LiteralPath $tmp -Value $input -NoNewline
+      # Delete the export archive of THIS (successfully migrated) repo from the Bitbucket host.
+      # Never fails the migration: problems are logged as warnings.
+      function Remove-ExportArchive([string]$keyPath) {
+        if (-not $CleanupArchive) { return }
+        $text = Get-Content -LiteralPath $log_file -Raw -ErrorAction SilentlyContinue
+        $exportId = $null
+        $m = [regex]::Matches("$text", 'Bitbucket_export_(\d+)\.tar')
+        if ($m.Count -gt 0) { $exportId = $m[$m.Count - 1].Groups[1].Value }
+        if (-not $exportId) {
+          $m = [regex]::Matches("$text", 'Export ID: *(\d+)')
+          if ($m.Count -gt 0) { $exportId = $m[$m.Count - 1].Groups[1].Value }
+        }
+        if (-not $exportId) {
+          Append-Log ("[{0}] [WARNING] Archive cleanup skipped: export ID not found in the gh bbs2gh output." -f (Get-Date))
+          return
+        }
+        $archive = "$ArchiveSharedHome/data/migration/export/Bitbucket_export_$exportId.tar"
+        $q = "'" + $archive.Replace("'", "'\''") + "'"
+        $remote = "if [ -f $q ]; then rm -f -- $q && echo DELETED; else echo NOT_FOUND; fi"
+        $port = if ($env:BBS_SSH_PORT) { $env:BBS_SSH_PORT } else { '22' }
+        $out = (& ssh -i $keyPath -p $port -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=30 "$SSH_USER@$ArchiveSshHost" $remote 2>&1 | Out-String).Trim()
+        $rc = $LASTEXITCODE
+        if ($rc -eq 0 -and $out -match 'DELETED') {
+          Append-Log ("[{0}] [CLEANUP] Deleted export archive {1}:{2}" -f (Get-Date), $ArchiveSshHost, $archive)
+        } elseif ($rc -eq 0 -and $out -match 'NOT_FOUND') {
+          Append-Log ("[{0}] [WARNING] Archive cleanup: {1} not found on {2} (already removed, or BBS_SHARED_HOME differs)." -f (Get-Date), $archive, $ArchiveSshHost)
+        } else {
+          $flat = $out -replace '\s+', ' '
+          Append-Log ("[{0}] [WARNING] Archive cleanup failed for {1} on {2} (ssh exit {3}): {4}" -f (Get-Date), $archive, $ArchiveSshHost, $rc, $flat)
+          Append-Log ("::warning title=Export archive not deleted::{0} on {1} could not be deleted ({2}). The migration itself succeeded; delete the file manually." -f $archive, $ArchiveSshHost, $flat)
+        }
+      }
+
+      function Test-KeyContent([string]$keyValue) {
+        return (-not [string]::IsNullOrEmpty($keyValue)) -and $keyValue.Contains('BEGIN') -and $keyValue.Contains('PRIVATE KEY')
+      }
+
+      function Resolve-KeyPath([string]$keyValue, [string]$fallbackPath) {
+        if (Test-KeyContent $keyValue) {
+          $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("bbs2gh_sshkey_{0}.pem" -f [guid]::NewGuid().ToString('N'))
+          # Trailing newline: OpenSSH (archive cleanup) rejects keys without one
+          Set-Content -LiteralPath $tmp -Value ($keyValue.TrimEnd("`r", "`n") + "`n") -NoNewline
           try { & chmod 600 $tmp *> $null } catch { }
           return $tmp
-        } elseif ([string]::IsNullOrEmpty($input) -and -not [string]::IsNullOrEmpty($fallbackPath)) {
+        } elseif ([string]::IsNullOrEmpty($keyValue) -and -not [string]::IsNullOrEmpty($fallbackPath)) {
           return $fallbackPath
         } else {
-          return $input
+          return $keyValue
         }
       }
 
@@ -604,12 +708,18 @@ while (($QUEUE.Count -gt 0) -or ($JOB_JOBS.Keys.Count -gt 0)) {
         }
 
         Append-Log ("[{0}] [SUCCESS] Migration: {1}/{2} -> {3}/{4}" -f (Get-Date), $projectKey, $repoSlug, $github_org, $github_repo)
+        # Only reached after State: SUCCEEDED, so failed migrations keep their archive.
+        try { Remove-ExportArchive $resolvedKey } catch { Append-Log ("[{0}] [WARNING] Archive cleanup failed: {1}" -f (Get-Date), $_.Exception.Message) }
         "SUCCESS" | Set-Content -LiteralPath "$log_file.result"
       } catch {
         Add-Content -LiteralPath $log_file -Value $_.Exception.Message
         "FAILED" | Set-Content -LiteralPath "$log_file.result"
+      } finally {
+        if ((Test-KeyContent $SSH_PRIVATE_KEY) -and $resolvedKey) {
+          Remove-Item -LiteralPath $resolvedKey -Force -ErrorAction SilentlyContinue
+        }
       }
-    } -ArgumentList $projectKey,$projectName,$repoSlug,$github_org,$github_repo,$gh_repo_visibility,$log_file,$BBS_BASE_URL,$env:SSH_USER,$env:SSH_PRIVATE_KEY_PATH,$env:SSH_PRIVATE_KEY,$TARGET_API_URL,$STORAGE_ARGS,$BBS_SHARED_HOME
+    } -ArgumentList $projectKey,$projectName,$repoSlug,$github_org,$github_repo,$gh_repo_visibility,$log_file,$BBS_BASE_URL,$env:SSH_USER,$env:SSH_PRIVATE_KEY_PATH,$env:SSH_PRIVATE_KEY,$TARGET_API_URL,$STORAGE_ARGS,$BBS_SHARED_HOME,$CLEANUP_ARCHIVE,$ARCHIVE_SSH_HOST,$ARCHIVE_SHARED_HOME
 
     $JOB_JOBS[$job.Id] = $repo_info
     $JOB_LOGS[$job.Id] = $log_file
@@ -682,7 +792,8 @@ Write-Host ""
 Write-Host ""
 Write-Host "[INFO] All migrations completed."
 $total_repos = (Get-Content -LiteralPath $CSV_PATH).Count - 1
-Write-Host "[SUMMARY] Total: $total_repos / Migrated: $($MIGRATED.Count) / Failed: $($FAILED.Count) / Skipped (large files): $($SKIPPED_LARGE.Count)"
+$SKIPPED_TOTAL = $SKIPPED_LARGE.Count + $SKIPPED_LFS.Count
+Write-Host "[SUMMARY] Total: $total_repos / Migrated: $($MIGRATED.Count) / Failed: $($FAILED.Count) / Skipped (large files): $($SKIPPED_LARGE.Count) / Skipped (Git LFS): $($SKIPPED_LFS.Count)"
 Write-Host "[INFO] Wrote migration results with Migration_Status column: $OUTPUT_CSV_PATH"
 
 # Clean up per-repo log files - their content was already streamed to the Actions run log
@@ -696,9 +807,16 @@ if ($SKIPPED_LARGE.Count -gt 0) {
     Write-Host "::warning::Skipped (large files): $($p[3])/$($p[4]) ($($p[0])/$($p[2]))"
   }
 }
+if ($SKIPPED_LFS.Count -gt 0) {
+  Write-Host "::warning::$($SKIPPED_LFS.Count) Git LFS repository(ies) were skipped (listed in LFS_REPOS_CSV)."
+  foreach ($item in $SKIPPED_LFS) {
+    $p = $item.Split(',',6)
+    Write-Host "::warning::Skipped (Git LFS): $($p[3])/$($p[4]) ($($p[0])/$($p[2]))"
+  }
+}
 
-if ($MIGRATED.Count -eq 0 -and $FAILED.Count -eq 0 -and $SKIPPED_LARGE.Count -gt 0) {
-  Write-Host "::notice::No migrations were attempted - all $($SKIPPED_LARGE.Count) repository(ies) were deliberately skipped due to large files."
+if ($MIGRATED.Count -eq 0 -and $FAILED.Count -eq 0 -and $SKIPPED_TOTAL -gt 0) {
+  Write-Host "::notice::No migrations were attempted - all $SKIPPED_TOTAL repository(ies) were deliberately skipped (large files or Git LFS)."
   exit 0
 } elseif ($MIGRATED.Count -eq 0) {
   Write-Host "::error::No repositories were migrated successfully (0 succeeded out of $total_repos)."
@@ -708,10 +826,10 @@ if ($MIGRATED.Count -eq 0 -and $FAILED.Count -eq 0 -and $SKIPPED_LARGE.Count -gt
   }
   exit 1
 } elseif ($FAILED.Count -eq 0) {
-  Write-Host "::notice::All $($MIGRATED.Count) attempted repositories migrated successfully ($($SKIPPED_LARGE.Count) skipped, $total_repos in CSV)"
+  Write-Host "::notice::All $($MIGRATED.Count) attempted repositories migrated successfully ($SKIPPED_TOTAL skipped, $total_repos in CSV)"
   exit 0
 } else {
-  Write-Host "::warning::Migration completed with partial success: $($MIGRATED.Count) succeeded, $($FAILED.Count) failed, $($SKIPPED_LARGE.Count) skipped out of $total_repos total"
+  Write-Host "::warning::Migration completed with partial success: $($MIGRATED.Count) succeeded, $($FAILED.Count) failed, $SKIPPED_TOTAL skipped out of $total_repos total"
   foreach ($item in $FAILED) {
     $p = $item.Split(',',6)
     Write-Host "::warning::Failed: $($p[3])/$($p[4]) ($($p[0])/$($p[2]))"
