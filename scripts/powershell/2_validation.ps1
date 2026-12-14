@@ -19,6 +19,7 @@ for ($i=0; $i -lt $args.Count; $i++) {
 }
 
 $COMMIT_CHECK = if ($env:COMMIT_CHECK) { $env:COMMIT_CHECK } else { 'true' }
+$SKIP_SHA_CHECK = if ($env:SKIP_SHA_CHECK) { $env:SKIP_SHA_CHECK } else { 'false' }
 $FAIL_ON_VALIDATION_FAILURES = if ($env:FAIL_ON_VALIDATION_FAILURES) { $env:FAIL_ON_VALIDATION_FAILURES } else { 'false' }
 
 if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
@@ -350,12 +351,17 @@ foreach ($line in $lines) {
         if ($ghCount -eq $bbsCount) { $countOk = 'true' }
         $shaOk = 'false'
         if ($ghSha -eq $bbsSha) { $shaOk = 'true' }
+        if ($SKIP_SHA_CHECK -eq 'true') { $shaOk = 'skipped' }
 
         if ($countOk -eq 'false') { $commitsMatchAll = 'false' }
         if ($shaOk -eq 'false') { $shasMatchAll = 'false' }
 
         ("Branch '$br': BBS Commits=$bbsCount | GitHub Commits=$ghCount | $(Status-Marker $countOk)") | Tee-Object -FilePath $LOG_FILE -Append
-        ("Branch '$br': BBS SHA=$bbsSha | GitHub SHA=$ghSha | $(Status-Marker $shaOk)") | Tee-Object -FilePath $LOG_FILE -Append
+        if ($shaOk -eq 'skipped') {
+          ("Branch '$br': BBS SHA=$bbsSha | GitHub SHA=$ghSha | SHA check skipped (history rewritten)") | Tee-Object -FilePath $LOG_FILE -Append
+        } else {
+          ("Branch '$br': BBS SHA=$bbsSha | GitHub SHA=$ghSha | $(Status-Marker $shaOk)") | Tee-Object -FilePath $LOG_FILE -Append
+        }
       }
     }
   }
@@ -365,6 +371,9 @@ foreach ($line in $lines) {
     $gh_notes = "repo not found or no access"
   } elseif ($ghBranchCount -eq 0 -and $bbsBranchCount -gt 0) {
     $gh_notes = "no branches on GH"
+  }
+  if ($SKIP_SHA_CHECK -eq 'true') {
+    $gh_notes = if ($gh_notes) { "$gh_notes; history rewritten - SHAs not compared" } else { "history rewritten - SHAs not compared" }
   }
 
   ("✅ Validation completed for: $ghOrg/$ghRepo") | Tee-Object -FilePath $LOG_FILE -Append

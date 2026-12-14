@@ -11,6 +11,20 @@ validation-log-*.txt
 validation-summary-*.csv
 validation-summary-*.md
 
+# Git LFS outputs
+lfs-repos-*.csv
+lfs-detection-report-*.csv
+lfs-migration-output-*.csv
+lfs-migration-*.txt
+
+# Large-file outputs
+large-file-repos-*.csv
+large-file-report-*.csv
+large-file-migration-output-*.csv
+large-file-migration-*.txt
+large-file-sha-map-*.csv
+repo-size-report-*.csv
+
 # ----- Secrets / local config -----
 *.pem
 *.key

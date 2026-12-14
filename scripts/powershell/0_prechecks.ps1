@@ -229,24 +229,47 @@ function Discover-Repos-For-Project([string]$projectKey) {
   }
 }
 
-function Get-Open-Pr-Count([string]$projectKey, [string]$repoSlug) {
+# Returns every OPEN pull request of a repo as a flat record (title, state, branches, author,
+# approvals, dates, URL), or the string "ERROR" if any page fails.
+function Get-Open-Prs([string]$projectKey, [string]$repoSlug) {
   $start = 0
-  $total = 0
+  $prs = [System.Collections.Generic.List[object]]::new()
   $encProjectKey = UrlEncode $projectKey
   $encRepoSlug = UrlEncode $repoSlug
+  $fmt = { param($ms) if ($null -eq $ms) { '' } else { [DateTimeOffset]::FromUnixTimeMilliseconds([int64]$ms).UtcDateTime.ToString('yyyy-MM-dd HH:mm') + ' UTC' } }
   while ($true) {
     try {
       $resp = Curl-Json "$BASE_URL/rest/api/1.0/projects/$encProjectKey/repos/$encRepoSlug/pull-requests?state=OPEN&limit=100&start=$start"
     } catch {
+      Write-Host "[ERROR] $projectKey/${repoSlug}: pull-requests API call failed: $($_.Exception.Message)"
       return "ERROR"
     }
-    if ($resp.values) { $total += @($resp.values).Count }
+    if ($null -eq $resp -or $null -eq $resp.PSObject.Properties['values']) { return "ERROR" }
+    foreach ($p in @($resp.values)) {
+      if ($null -eq $p) { continue }
+      $reviewers = @($p.reviewers | Where-Object { $_ })
+      $url = if ($p.links.self) { @($p.links.self)[0].href } else { "$BASE_URL/projects/$projectKey/repos/$repoSlug/pull-requests/$($p.id)" }
+      $prs.Add([pscustomobject]@{
+        project_key   = $projectKey
+        repo_slug     = $repoSlug
+        pr_id         = $p.id
+        title         = "$($p.title)"
+        state         = "$(if ($p.state) { $p.state } else { 'OPEN' })$(if ($p.draft -eq $true) { ' (draft)' })"
+        source_branch = "$(if ($p.fromRef.displayId) { $p.fromRef.displayId } else { $p.fromRef.id })"
+        target_branch = "$(if ($p.toRef.displayId) { $p.toRef.displayId } else { $p.toRef.id })"
+        author        = "$(if ($p.author.user.displayName) { $p.author.user.displayName } else { $p.author.user.name })"
+        approvals     = "$(@($reviewers | Where-Object { $_.approved -eq $true }).Count)/$($reviewers.Count)"
+        created       = (& $fmt $p.createdDate)
+        updated       = (& $fmt $p.updatedDate)
+        url           = $url
+      })
+    }
     if ($resp.isLastPage -eq $true) { break }
     $nextStart = $resp.nextPageStart
     if ($null -eq $nextStart -or $nextStart -eq '') { break }
     $start = [int]$nextStart
   }
-  return $total
+  return ,$prs
 }
 
 $script:LargeFileReport = "large_files_report-$timestamp.csv"
@@ -328,7 +351,10 @@ $rows_tmp = [System.IO.Path]::GetTempFileName()
 if ((Test-Path -LiteralPath $CSV_PATH) -and ((Get-Item -LiteralPath $CSV_PATH).Length -gt 0)) {
   $header = (Get-Content -LiteralPath $CSV_PATH -TotalCount 1)
   if (($header -match 'project-key') -and ($header -match ',repo')) {
-    Get-Content -LiteralPath $CSV_PATH | Select-Object -Skip 1 | Set-Content -LiteralPath $rows_tmp
+    # Keep project-key,project-name,repo; is_archived is unknown for CSV rows (column 4 is github_org)
+    Get-Content -LiteralPath $CSV_PATH | Select-Object -Skip 1 | ForEach-Object {
+      $c = $_.Split(','); "$($c[0]),$(if ($c.Count -ge 2) { $c[1] }),$(if ($c.Count -ge 3) { $c[2] }),"
+    } | Set-Content -LiteralPath $rows_tmp
   } else {
     Write-Host "[ERROR] CSV missing minimum columns: project-key,repo"
     Write-Host "[INFO] Falling back to auto-discovery."
@@ -360,7 +386,14 @@ Invoke-LargeFileScan
 
 $ready_tmp = [System.IO.Path]::GetTempFileName()
 $results_tmp = [System.IO.Path]::GetTempFileName()
-"project_key,project_name,repo_slug,is_archived,open_pr_count,warnings,ready_to_migrate,has_large_files" | Set-Content -LiteralPath $results_tmp
+"project_key,project_name,repo_slug,is_archived,open_pr_count,warnings,ready_to_migrate,has_large_files,open_prs_url" | Set-Content -LiteralPath $results_tmp
+
+# Open-PR details (one row per PR), written next to the main output CSV
+$outDir = Split-Path -Parent $OUTPUT_CSV
+if ([string]::IsNullOrEmpty($outDir)) { $outDir = '.' }
+$PR_DETAILS_CSV = Join-Path $outDir "bbs_open_prs-$timestamp.csv"
+$PR_DETAILS_MD = Join-Path $outDir "bbs_open_prs-$timestamp.md"
+$allPrs = [System.Collections.Generic.List[object]]::new()
 
 $total_open_prs = 0
 $prCheckFailed = $false
@@ -373,20 +406,27 @@ foreach ($line in (Get-Content -LiteralPath $rows_tmp)) {
   $isArchived = if ($parts.Count -ge 4) { $parts[3] } else { '' }
 
   $repoSlug = Resolve-RepoSlug -ProjectKey $projKey -Value $repoSlug
-  $prResult = Get-Open-Pr-Count $projKey $repoSlug
-  if ($prResult -eq "ERROR") {
+  $prListUrl = "$BASE_URL/projects/$(UrlEncode $projKey)/repos/$(UrlEncode $repoSlug)/pull-requests"
+  $prResult = Get-Open-Prs $projKey $repoSlug
+  if ($prResult -is [string] -and $prResult -eq "ERROR") {
     $prCheckFailed = $true
     Write-Host "[ERROR] $projKey/${repoSlug}: failed to query open PRs (API error)"
-    "$projKey,$projName,$repoSlug,$(if([string]::IsNullOrEmpty($isArchived)){'false'}else{$isArchived}),ERROR,API_FAILURE,false,false" | Add-Content -LiteralPath $results_tmp
+    "$projKey,$projName,$repoSlug,$(if([string]::IsNullOrEmpty($isArchived)){'false'}else{$isArchived}),ERROR,API_FAILURE,false,false,$prListUrl" | Add-Content -LiteralPath $results_tmp
     continue
   }
-  $openPrs = [int]$prResult
+  $openPrs = $prResult.Count
   $total_open_prs += $openPrs
 
   $warns = ""
   if ($openPrs -gt 0) {
     $warns = "OPEN_PRS"
-    Write-Host "[INFO] $projKey/$repoSlug PRs(Open): $openPrs - informational only, repo is still migrated"
+    Write-Host "[INFO] $projKey/$repoSlug PRs(Open): $openPrs - informational only, repo is still migrated (PRs are not migrated)"
+    foreach ($p in $prResult) {
+      Write-Host "       #$($p.pr_id) [$($p.state)] $($p.title)"
+      Write-Host "          $($p.source_branch) -> $($p.target_branch) | author: $($p.author) | approvals: $($p.approvals) | updated: $($p.updated)"
+      Write-Host "          $($p.url)"
+      $allPrs.Add($p)
+    }
   } else {
     Write-Host "[OK] $projKey/$repoSlug PRs(Open): $openPrs"
   }
@@ -402,11 +442,23 @@ foreach ($line in (Get-Content -LiteralPath $rows_tmp)) {
   if ($hasLarge) { $ready = $false }
   if ($ready) { "$projKey/$repoSlug" | Add-Content -LiteralPath $ready_tmp }
 
-  "$projKey,$projName,$repoSlug,$(if([string]::IsNullOrEmpty($isArchived)){'false'}else{$isArchived}),$openPrs,$warns,$ready,$hasLarge" | Add-Content -LiteralPath $results_tmp
+  "$projKey,$projName,$repoSlug,$(if([string]::IsNullOrEmpty($isArchived)){'false'}else{$isArchived}),$openPrs,$warns,$ready,$hasLarge,$prListUrl" | Add-Content -LiteralPath $results_tmp
 }
 
 Move-Item -Force -LiteralPath $results_tmp -Destination $OUTPUT_CSV
 Write-Host "[INFO] Wrote precheck CSV: $OUTPUT_CSV"
+if ($allPrs.Count -gt 0) {
+  $allPrs | Export-Csv -LiteralPath $PR_DETAILS_CSV -NoTypeInformation -Encoding utf8
+  $md = [System.Collections.Generic.List[string]]::new()
+  $md.Add('| Repo | PR | Title | State | Source → Target | Author | Approvals | Updated |')
+  $md.Add('|-|-|-|-|-|-|-|-|')
+  foreach ($p in $allPrs) {
+    $t = ($p.title -replace '[\r\n]+', ' ') -replace '\|', '\|'
+    $md.Add("| ``$($p.project_key)/$($p.repo_slug)`` | [#$($p.pr_id)]($($p.url)) | $t | $($p.state) | ``$($p.source_branch)`` → ``$($p.target_branch)`` | $($p.author) | $($p.approvals) | $($p.updated) |")
+  }
+  $md | Set-Content -LiteralPath $PR_DETAILS_MD -Encoding utf8
+  Write-Host "[INFO] Wrote open-PR details: $PR_DETAILS_CSV (and $PR_DETAILS_MD)"
+}
 
 if ((Test-Path -LiteralPath $ready_tmp) -and ((Get-Item -LiteralPath $ready_tmp).Length -gt 0)) {
   Write-Host ""

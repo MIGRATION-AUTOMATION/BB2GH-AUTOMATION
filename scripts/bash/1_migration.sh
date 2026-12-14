@@ -13,7 +13,7 @@
 # BBS_SHARED_HOME (shared home path ON the Bitbucket Server host; defaults to
 #   $BITBUCKET_HOME/shared when BITBUCKET_HOME is set, else the gh bbs2gh default)
 # SSH_USER
-# SSH_PRIVATE_KEY_PATH or SSH_PRIVATE_KEY (raw PEM; should NOT be passphrase-protected)
+# SSH_PRIVATE_KEY (key contents) or SSH_PRIVATE_KEY_PATH (path to a key file); not passphrase-protected
 # GH_TOKEN/GH_PAT or gh auth login
 #
 # Optional for Data Residency:
@@ -151,6 +151,9 @@ detect_bbs_install() {
 detect_bbs_install || true
 
 BBS_SHARED_HOME_ARGS=()
+# gh bbs2gh's default shared home on Linux; the archive cleanup below uses the same path.
+BBS_DEFAULT_SHARED_HOME="/var/atlassian/application-data/bitbucket/shared"
+BBS_SHARED_HOME_EFFECTIVE="${BBS_DEFAULT_SHARED_HOME}"
 resolve_bbs_shared_home() {
   local shared="${BBS_SHARED_HOME:-}"
   if [[ -z "$shared" && -n "${BITBUCKET_HOME:-}" ]]; then
@@ -168,9 +171,10 @@ resolve_bbs_shared_home() {
     fi
   fi
   if [[ -z "$shared" ]]; then
-    echo -e "\033[33m[WARNING] Neither BBS_SHARED_HOME nor BITBUCKET_HOME is set. gh bbs2gh will look for the export archive under its default shared home (/var/atlassian/application-data/bitbucket/shared). Set BBS_SHARED_HOME to the shared home path ON THE BITBUCKET SERVER HOST if your install differs.\033[0m"
+    echo -e "\033[33m[WARNING] Neither BBS_SHARED_HOME nor BITBUCKET_HOME is set. gh bbs2gh will look for the export archive under its default shared home (${BBS_DEFAULT_SHARED_HOME}). Set BBS_SHARED_HOME to the shared home path ON THE BITBUCKET SERVER HOST if your install differs.\033[0m"
     return 0
   fi
+  BBS_SHARED_HOME_EFFECTIVE="${shared%/}"
   BBS_SHARED_HOME_ARGS=(--bbs-shared-home "$shared")
   echo -e "\033[32m[OK] Bitbucket shared home passed to gh bbs2gh: ${shared}\033[0m"
   return 0
@@ -203,6 +207,33 @@ fi
 if [[ -z "${SSH_PRIVATE_KEY_PATH:-}" && -z "${SSH_PRIVATE_KEY:-}" ]]; then
   echo -e "\033[31m[ERROR] Provide SSH_PRIVATE_KEY_PATH or SSH_PRIVATE_KEY.\033[0m"
   exit 1
+fi
+
+############################################
+# Export archive cleanup (Bitbucket shared home)
+############################################
+# gh bbs2gh leaves Bitbucket_export_<id>.tar in <shared home>/data/migration/export on the
+# Bitbucket host. After a repo migrates successfully, its archive is deleted over SSH with
+# the same user/key/port/host gh bbs2gh downloads it with. Failed and in-progress migrations
+# are never touched. BBS_CLEANUP_ARCHIVE=false keeps every archive.
+CLEANUP_ARCHIVE=true
+case "${BBS_CLEANUP_ARCHIVE:-true}" in
+  [Nn]|[Nn][Oo]|0|[Ff][Aa][Ll][Ss][Ee]) CLEANUP_ARCHIVE=false ;;
+esac
+ARCHIVE_SSH_HOST="${BBS_ARCHIVE_DOWNLOAD_HOST:-}"
+if [[ -z "$ARCHIVE_SSH_HOST" ]]; then
+  ARCHIVE_SSH_HOST="${BBS_BASE_URL#*://}"   # strip scheme
+  ARCHIVE_SSH_HOST="${ARCHIVE_SSH_HOST%%/*}" # strip path
+  ARCHIVE_SSH_HOST="${ARCHIVE_SSH_HOST##*@}" # strip user info
+  ARCHIVE_SSH_HOST="${ARCHIVE_SSH_HOST%:*}"  # strip port
+fi
+if [[ "$CLEANUP_ARCHIVE" == true ]]; then
+  if ! command -v ssh >/dev/null 2>&1; then
+    echo -e "\033[33m[WARNING] ssh client not found - export archives will NOT be deleted from the Bitbucket host after migration.\033[0m"
+    CLEANUP_ARCHIVE=false
+  else
+    echo -e "\033[32m[OK] Export archives of successfully migrated repos will be deleted from ${SSH_USER}@${ARCHIVE_SSH_HOST}:<shared home>/data/migration/export (BBS_CLEANUP_ARCHIVE=false to keep them).\033[0m"
+  fi
 fi
 
 # Target API URL banner
@@ -380,9 +411,9 @@ update_repo_status_in_csv() {
 resolve_key_path() {
   local input="${1:-}"
   if [[ -n "$input" && "$input" == *"BEGIN"* && "$input" == *"PRIVATE KEY"* ]]; then
-    local tmp; tmp="$(mktemp --suffix=.pem)"
+    local tmp; tmp="$(mktemp "${TMPDIR:-/tmp}/bbs2gh_sshkey.XXXXXX")"
     chmod 600 "$tmp"
-    printf "%s" "$input" > "$tmp"
+    printf "%s\n" "${input%$'\n'}" > "$tmp"  # OpenSSH (archive cleanup) rejects keys without a final newline
     echo "$tmp"
   elif [[ -z "$input" && -n "${SSH_PRIVATE_KEY_PATH:-}" ]]; then
     echo "$SSH_PRIVATE_KEY_PATH"
@@ -400,6 +431,37 @@ is_key_encrypted() {
   return 1
 }
 
+# Delete the export archive of ONE successfully migrated repo from the Bitbucket host.
+# args: log_file key_path. Never fails the migration: problems are logged as warnings.
+cleanup_export_archive() {
+  local log_file="$1" key="$2" export_id archive remote_cmd out rc
+  [[ "$CLEANUP_ARCHIVE" == true ]] || return 0
+
+  # gh bbs2gh logs "Export started. Export ID: <id>" and ".../Bitbucket_export_<id>.tar".
+  # Only digits are accepted, so the path below can only ever name this repo's archive.
+  export_id="$(grep -oE 'Bitbucket_export_[0-9]+\.tar' "$log_file" | tail -n 1 | grep -oE '[0-9]+' || true)"
+  [[ -n "$export_id" ]] || export_id="$(grep -oE 'Export ID: *[0-9]+' "$log_file" | tail -n 1 | grep -oE '[0-9]+' || true)"
+  if [[ ! "$export_id" =~ ^[0-9]+$ ]]; then
+    printf '[%s] [WARNING] Archive cleanup skipped: export ID not found in the gh bbs2gh output.\n' "$(date)"
+    return 0
+  fi
+  archive="${BBS_SHARED_HOME_EFFECTIVE}/data/migration/export/Bitbucket_export_${export_id}.tar"
+
+  printf -v remote_cmd 'if [ -f %q ]; then rm -f -- %q && echo DELETED; else echo NOT_FOUND; fi' "$archive" "$archive"
+  out="$(ssh -i "$key" -p "${BBS_SSH_PORT:-22}" \
+           -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=30 \
+           "${SSH_USER}@${ARCHIVE_SSH_HOST}" "$remote_cmd" 2>&1)" && rc=0 || rc=$?
+  if [[ $rc -eq 0 && "$out" == *DELETED* ]]; then
+    printf '[%s] [CLEANUP] Deleted export archive %s:%s\n' "$(date)" "${ARCHIVE_SSH_HOST}" "$archive"
+  elif [[ $rc -eq 0 && "$out" == *NOT_FOUND* ]]; then
+    printf '[%s] [WARNING] Archive cleanup: %s not found on %s (already removed, or BBS_SHARED_HOME differs).\n' "$(date)" "$archive" "${ARCHIVE_SSH_HOST}"
+  else
+    printf '[%s] [WARNING] Archive cleanup failed for %s on %s (ssh exit %s): %s\n' "$(date)" "$archive" "${ARCHIVE_SSH_HOST}" "$rc" "${out//$'\n'/ }"
+    printf '::warning title=Export archive not deleted::%s on %s could not be deleted (%s). The migration itself succeeded; delete the file manually.\n' "$archive" "${ARCHIVE_SSH_HOST}" "${out//$'\n'/ }"
+  fi
+  return 0
+}
+
 ############################################
 # Migration function (no console noise)
 ############################################
@@ -413,7 +475,7 @@ migrate_repository() {
       "$(date)" "${projectKey}" "${bbsRepoSlug}" "${github_org}" "${github_repo}" "${gh_repo_visibility}"
 
     local resolvedKey; resolvedKey="$(resolve_key_path "${SSH_PRIVATE_KEY:-${SSH_PRIVATE_KEY_PATH:-}}")"
-    if [[ -n "${SSH_PRIVATE_KEY:-}" ]]; then
+    if [[ "${SSH_PRIVATE_KEY:-}" == *"BEGIN"* && "${SSH_PRIVATE_KEY:-}" == *"PRIVATE KEY"* ]]; then
       trap 'rm -f "${resolvedKey}"' RETURN
     fi
     if [[ -z "$resolvedKey" || ! -f "$resolvedKey" ]]; then
@@ -459,6 +521,9 @@ migrate_repository() {
 
     printf '[%s] [SUCCESS] Migration: %s/%s -> %s/%s\n' \
       "$(date)" "${projectKey}" "${bbsRepoSlug}" "${github_org}" "${github_repo}"
+
+    # Only reached after State: SUCCEEDED, so failed migrations keep their archive.
+    cleanup_export_archive "${log_file}" "${resolvedKey}"
     return 0
   } >> "${log_file}" 2>&1
 }
@@ -475,6 +540,7 @@ QUEUE=()
 MIGRATED=()
 FAILED=()
 SKIPPED_LARGE=()
+SKIPPED_LFS=()
 NOT_FOUND=()
 
 ############################################
@@ -487,6 +553,27 @@ esac
 
 declare -A LARGE_FILE_SKIP=()
 LARGE_FILE_SKIP_TOTAL=0
+declare -A LFS_SKIP=()
+
+read_skip_keys() {
+  local f="$1" pk rs key line hdr idx name pk_idx=0 rs_idx=1
+  local -n target="$2"
+  local -a H=() F=()
+  IFS= read -r hdr < "$f" || true
+  mapfile -t H < <(parse_csv_line "${hdr%$'\r'}")
+  for idx in "${!H[@]}"; do
+    name="$(strip_quotes "${H[$idx]}")"
+    [[ "$name" == "project-key" ]] && pk_idx=$idx
+    [[ "$name" == "repo" ]] && rs_idx=$idx
+  done
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    mapfile -t F < <(parse_csv_line "${line%$'\r'}")
+    pk="$(strip_quotes "${F[$pk_idx]:-}")"; rs="$(strip_quotes "${F[$rs_idx]:-}")"
+    [[ -z "$pk" || -z "$rs" || "$pk" == "project_key" || "$pk" == "project-key" ]] && continue
+    key="${pk}/${rs}"
+    target["$key"]=1
+  done < "$f"
+}
 
 load_large_file_skip_list() {
   if [[ "${MIGRATE_LARGE_FILE_REPOS_FLAG}" == true ]]; then
@@ -505,22 +592,29 @@ load_large_file_skip_list() {
     logv "No large-file skip-list found; every repo in the CSV will be attempted."
     return 0
   fi
-  local pk rs _rest key
-  while IFS=',' read -r pk rs _rest; do
-    pk="$(strip_quotes "${pk:-}")"; rs="$(strip_quotes "${rs:-}")"
-    [[ -z "$pk" || -z "$rs" || "$pk" == "project_key" ]] && continue
-    key="${pk}/${rs}"
-    if [[ -z "${LARGE_FILE_SKIP[$key]:-}" ]]; then
-      LARGE_FILE_SKIP[$key]=1
-      LARGE_FILE_SKIP_TOTAL=$(( LARGE_FILE_SKIP_TOTAL + 1 ))
-    fi
-  done < "$f"
+  read_skip_keys "$f" LARGE_FILE_SKIP
+  LARGE_FILE_SKIP_TOTAL=${#LARGE_FILE_SKIP[@]}
   if (( LARGE_FILE_SKIP_TOTAL > 0 )); then
     echo -e "\033[33m[WARNING] Large-file skip-list loaded from ${f}: ${LARGE_FILE_SKIP_TOTAL} repo(s) will be skipped. Set MIGRATE_LARGE_FILE_REPOS=true to migrate them anyway.\033[0m"
   fi
   return 0
 }
 load_large_file_skip_list
+
+load_lfs_skip_list() {
+  local f="${LFS_REPOS_CSV:-}"
+  [[ -z "$f" ]] && return 0
+  if [[ ! -f "$f" ]]; then
+    echo -e "\033[31m[ERROR] LFS_REPOS_CSV not found: ${f}\033[0m"
+    exit 1
+  fi
+  read_skip_keys "$f" LFS_SKIP
+  if (( ${#LFS_SKIP[@]} > 0 )); then
+    echo -e "\033[33m[WARNING] Git LFS skip-list loaded from ${f}: ${#LFS_SKIP[@]} repo(s) will be skipped.\033[0m"
+  fi
+  return 0
+}
+load_lfs_skip_list
 
 ############################################
 # Repo slug resolution (gh bbs2gh --bbs-repo expects the slug, not the display name)
@@ -677,6 +771,12 @@ while IFS= read -r line; do
     continue
   fi
 
+  if [[ -n "${LFS_SKIP["${projectKey}/${repoSlug}"]:-}" ]]; then
+    echo "[WARNING] Skipping ${projectKey}/${repoSlug} -> ${github_org}/${github_repo}: Git LFS repository listed in LFS_REPOS_CSV."
+    SKIPPED_LFS+=("${projectKey}	${projectName}	${repoSlug}	${github_org}	${github_repo}	${gh_repo_visibility}")
+    continue
+  fi
+
   QUEUE+=("${projectKey}	${projectName}	${repoSlug}	${github_org}	${github_repo}	${gh_repo_visibility}")
 done < "${CSV_PATH}"
 
@@ -692,6 +792,10 @@ for item in ${SKIPPED_LARGE[@]+"${SKIPPED_LARGE[@]}"}; do
   IFS=$'\t' read -r projectKey projectName repoSlug github_org github_repo gh_repo_visibility <<< "${item}"
   append_status_row "${projectKey}" "${projectName}" "${repoSlug}" "${github_org}" "${github_repo}" "${gh_repo_visibility}" "Skipped - Large Files" ""
 done
+for item in ${SKIPPED_LFS[@]+"${SKIPPED_LFS[@]}"}; do
+  IFS=$'\t' read -r projectKey projectName repoSlug github_org github_repo gh_repo_visibility <<< "${item}"
+  append_status_row "${projectKey}" "${projectName}" "${repoSlug}" "${github_org}" "${github_repo}" "${gh_repo_visibility}" "Skipped - Git LFS" ""
+done
 for item in ${NOT_FOUND[@]+"${NOT_FOUND[@]}"}; do
   IFS=$'\t' read -r projectKey projectName repoSlug github_org github_repo gh_repo_visibility <<< "${item}"
   append_status_row "${projectKey}" "${projectName}" "${repoSlug}" "${github_org}" "${github_repo}" "${gh_repo_visibility}" "Failure - Repo Not Found" ""
@@ -701,6 +805,9 @@ echo "[INFO] Starting migration with ${MAX_CONCURRENT} concurrent jobs..."
 echo "[INFO] Processing ${#QUEUE[@]} repositories from: ${CSV_PATH}"
 if (( ${#SKIPPED_LARGE[@]} > 0 )); then
   echo "[INFO] Skipping ${#SKIPPED_LARGE[@]} repositories flagged with large files (deferred for Git LFS migration)."
+fi
+if (( ${#SKIPPED_LFS[@]} > 0 )); then
+  echo "[INFO] Skipping ${#SKIPPED_LFS[@]} Git LFS repositories listed in LFS_REPOS_CSV."
 fi
 echo "[INFO] Initialized migration status output: ${OUTPUT_CSV_PATH}"
 
@@ -801,7 +908,8 @@ done
 echo
 echo "[INFO] All migrations completed."
 total_repos=$(( $(wc -l < "${CSV_PATH}") - 1 ))
-echo "[SUMMARY] Total: ${total_repos} / Migrated: ${#MIGRATED[@]} / Failed: ${#FAILED[@]} / Skipped (large files): ${#SKIPPED_LARGE[@]} / Not found in Bitbucket: ${#NOT_FOUND[@]}"
+SKIPPED_TOTAL=$(( ${#SKIPPED_LARGE[@]} + ${#SKIPPED_LFS[@]} ))
+echo "[SUMMARY] Total: ${total_repos} / Migrated: ${#MIGRATED[@]} / Failed: ${#FAILED[@]} / Skipped (large files): ${#SKIPPED_LARGE[@]} / Skipped (Git LFS): ${#SKIPPED_LFS[@]} / Not found in Bitbucket: ${#NOT_FOUND[@]}"
 
 if (( ${#NOT_FOUND[@]} > 0 )); then
   for item in "${NOT_FOUND[@]}"; do
@@ -818,12 +926,19 @@ if (( ${#SKIPPED_LARGE[@]} > 0 )); then
     echo "::warning::Skipped (large files): ${gh_org}/${gh_repo} (${pk}/${rs})"
   done
 fi
+if (( ${#SKIPPED_LFS[@]} > 0 )); then
+  echo "::warning::${#SKIPPED_LFS[@]} Git LFS repository(ies) were skipped (listed in LFS_REPOS_CSV)."
+  for item in "${SKIPPED_LFS[@]}"; do
+    IFS=$'\t' read -r pk _pn rs gh_org gh_repo _vis <<< "${item}"
+    echo "::warning::Skipped (Git LFS): ${gh_org}/${gh_repo} (${pk}/${rs})"
+  done
+fi
 
 ############################################
 # 3-way exit code + GitHub Actions annotations
 ############################################
-if (( ${#MIGRATED[@]} == 0 && ${#FAILED[@]} == 0 && ${#SKIPPED_LARGE[@]} > 0 )); then
-  echo "::notice::No migrations were attempted - all ${#SKIPPED_LARGE[@]} repository(ies) were deliberately skipped due to large files."
+if (( ${#MIGRATED[@]} == 0 && ${#FAILED[@]} == 0 && SKIPPED_TOTAL > 0 )); then
+  echo "::notice::No migrations were attempted - all ${SKIPPED_TOTAL} repository(ies) were deliberately skipped (large files or Git LFS)."
   exit 0
 
 elif (( ${#MIGRATED[@]} == 0 )); then
@@ -835,11 +950,11 @@ elif (( ${#MIGRATED[@]} == 0 )); then
   exit 1
 
 elif (( ${#FAILED[@]} == 0 )); then
-  echo "::notice::All ${#MIGRATED[@]} attempted repositories migrated successfully (${#SKIPPED_LARGE[@]} skipped, ${total_repos} in CSV)"
+  echo "::notice::All ${#MIGRATED[@]} attempted repositories migrated successfully (${SKIPPED_TOTAL} skipped, ${total_repos} in CSV)"
   exit 0
 
 else
-  echo "::warning::Migration completed with partial success: ${#MIGRATED[@]} succeeded, ${#FAILED[@]} failed, ${#SKIPPED_LARGE[@]} skipped out of ${total_repos} total"
+  echo "::warning::Migration completed with partial success: ${#MIGRATED[@]} succeeded, ${#FAILED[@]} failed, ${SKIPPED_TOTAL} skipped out of ${total_repos} total"
   for item in "${FAILED[@]}"; do
     IFS=$'\t' read -r pk _pn rs gh_org gh_repo _vis <<< "${item}"
     echo "::warning::Failed: ${gh_org}/${gh_repo} (${pk}/${rs})"

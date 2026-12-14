@@ -1,76 +1,128 @@
-BBS2GH – Environment Variables & Secrets
-=======================================
+BBS2GH – Secrets, Variables & Workflow Inputs
+=============================================
 
-REQUIRED (End-to-end migration)
--------------------------------
+The workflow's 'Validate configuration' job checks everything below that the enabled stages need
+and fails the run before any other job starts if something is missing or invalid.
+For manual runs: ./scripts/bash/validate_config.sh --csv repos.csv
+
+In GitHub Actions, put every SECRET and VARIABLE below on the 'bbs-migration'
+environment or at repository level (not both). When running the scripts by hand,
+export them as environment variables.
+
+
+REQUIRED
+--------
 
 GitHub:
-GH_PAT
+GH_PAT                       secret    scopes: repo, admin:org, workflow (large-file stage also creates repos with it)
 
-Bitbucket (required for migration):
-BBS_BASE_URL        # workflow input
-BBS_USERNAME
-BBS_PASSWORD
+Bitbucket:
+BBS_BASE_URL                 variable  e.g. http://bitbucket.example.com:7990
+BBS_USERNAME                 variable  always required (migration)
+BBS_PASSWORD                 secret    always required (migration)
 
-SSH (required for migration):
-SSH_USER
-SSH_PRIVATE_KEY    # must be unencrypted (no passphrase)
+Bitbucket API (pre-checks, validation, Git LFS & large-file stages) – set ONE of:
+BBS_PAT                      secret    used first when set
+BBS_AUTH_TYPE=Basic          variable  uses BBS_USERNAME / BBS_PASSWORD
 
-
-REQUIRED (Bitbucket API – prechecks & validation)
--------------------------------------------------
-
-Option 1: PAT (recommended)
-BBS_PAT
-
-Option 2: Basic authentication
-BBS_AUTH_TYPE=Basic
-BBS_USERNAME
-BBS_PASSWORD
+SSH (archive download):
+SSH_USER                     variable
+SSH_PRIVATE_KEY              secret    key contents; must be unencrypted (no passphrase)
+  - or -
+SSH_PRIVATE_KEY_PATH         variable  path to the key file on a self-hosted runner (e.g. /home/runner/.ssh/bbs_migration);
+                                       used when SSH_PRIVATE_KEY is empty; not usable on GitHub-hosted runners
 
 
-WORKFLOW INPUTS (not secrets)
------------------------------
+OPTIONAL
+--------
 
-csv_path
-bbs_base_url
-max_concurrent
-target_api_url
-approver
-runner_label
-run_prechecks
-run_migration
-run_post_validation
-
-
-OPTIONAL (Data Residency)
--------------------------
-
-TARGET_API_URL
+TARGET_API_URL               variable  GitHub Data Residency API endpoint (default https://api.github.com)
+BBS_SHARED_HOME              variable  shared home path on the Bitbucket host
+BITBUCKET_HOME               variable  Bitbucket home on the Bitbucket host; <BITBUCKET_HOME>/shared is used if BBS_SHARED_HOME is not set
+BBS_SSH_PORT                 variable  SSH port for the archive download (default 22)
+BBS_ARCHIVE_DOWNLOAD_HOST    variable  SSH host for the archive, if different from the BBS_BASE_URL host
+BBS_DISABLE_SSL_VERIFY       variable  true for self-signed / internal CA certificates
+COMMIT_CHECK                 variable  false skips per-branch commit/SHA checks (default true)
+FAIL_ON_VALIDATION_FAILURES  variable  true fails validation on any discrepancy (default false)
+BBS_CLEANUP_ARCHIVE          variable  false keeps the export archive on the Bitbucket host after a successful migration
+                                       (default true: deleted over SSH; SSH_USER needs write access to the export directory)
+GH_CLI_VERSION               variable  gh version installed on runners without gh, e.g. 2.81.0 (default: latest release)
 
 
 OPTIONAL STORAGE BACKENDS (auto-detected)
 -----------------------------------------
 
 Azure Blob Storage:
-AZURE_STORAGE_CONNECTION_STRING
+AZURE_STORAGE_CONNECTION_STRING   secret
 
 AWS S3:
-AWS_ACCESS_KEY_ID
-AWS_SECRET_ACCESS_KEY
-AWS_BUCKET_NAME
-AWS_REGION
+AWS_ACCESS_KEY_ID            secret
+AWS_SECRET_ACCESS_KEY        secret
+AWS_BUCKET_NAME              secret
+AWS_REGION                   secret
 
 NOTE:
 - Do NOT configure Azure and AWS together
 - If no storage variables are set, GitHub-owned storage is used
 
 
+SCRIPT VARIABLES (for manual runs; not Actions variables)
+---------------------------------------------------------
+
+RUN_LARGE_FILE_SCAN          false turns off the large-file scan in 0_prechecks.sh (on by default)
+LARGE_FILE_THRESHOLD_MB      large-file scan threshold in MB (default 400)
+LARGE_FILE_REPOS_CSV         skip-list for 1_migration.sh, legacy or repos.csv format (default: newest large_file_repos-*.csv in the current directory;
+                             the workflow sets it to the large-file repos unless skip_large_file_repos=false)
+MIGRATE_LARGE_FILE_REPOS     true makes 1_migration.sh ignore the skip-list
+LFS_REPOS_CSV                Git LFS repos for 1_migration.sh to skip (status "Skipped - Git LFS"); repos.csv format
+                             (the workflow sets it when LFS detection runs and migrate_lfs_repos=false)
+SKIP_SHA_CHECK               true makes 2_validation.sh skip SHA comparison (for repos whose history was rewritten)
+                             (the workflow sets it when validating large-file repos)
+VERBOSE                      1 for extra migration logging (the workflow sets it from the 'verbose' input)
+
+
+WORKFLOW INPUTS (set when you run the workflow)
+-----------------------------------------------
+
+environment                  default bbs-migration
+approval_environment         default bbs-migration-approval
+max_concurrent               default 10 (1-10)
+verbose                      default false
+runner_label                 default ubuntu-24.04 (pinned; ubuntu-latest moves to Ubuntu 26 from 2026-10-19)
+run_pre_validation           default true
+run_migration                default true
+run_post_validation          default true
+detect_lfs_repos             default false (true = detect and report Git LFS repos; with migrate_lfs_repos=false they are
+                             skipped and not migrated; shows the Git LFS / large files stage)
+migrate_lfs_repos            default false (true = LFS detection on; LFS repos migrated, then their LFS objects copied)
+skip_large_file_repos        default true (large-file repos found by the repository scan, which runs on every run, are skipped;
+                             false = attempt them - gh bbs2gh rejects files >= 400 MiB)
+lfs_max_concurrent           default 2 (1-10), also used for large-file repos
+migrate_large_file_repos     default false (true = large-file repos skipped by Migration, then converted to Git LFS and pushed
+                             to GitHub after a separate approval - REWRITES HISTORY)
+large_file_threshold_mb      default 400 (a repo is a large-file repo if any file in its history is this size or more)
+large_file_convert_above_mb  default 100 (max 100; files above this are converted to Git LFS in those repos)
+
+bbs2gh-gitlfs.yml (called by bbs2gh-migration, or run by hand): environment, approval_environment, runner_label, lfs_max_concurrent,
+migrate_lfs_objects, migrate_large_files, large_file_threshold_mb, large_file_convert_above_mb,
+source_run_id (bbs2gh-migration run ID whose repo-scan-<run-id> lists and migration results are used)
+
+
+INPUT FILES
+-----------
+
+repos.csv                    repos to migrate
+lfs-repos.csv                Git LFS repos, same columns as repos.csv; header only = detect from repos.csv
+large-file-repos.csv         large-file repos, same columns as repos.csv; header only = scan repos.csv
+
+
 MINIMAL RECOMMENDED SET (most common)
 ------------------------------------
 
-GH_PAT
-BBS_USERNAME
-BBS_PASSWORD
-SSH_USER
-SSH_PRIVATE_KEY
+GH_PAT                       secret
+BBS_BASE_URL                 variable
+BBS_USERNAME                 variable
+BBS_PASSWORD                 secret
+BBS_AUTH_TYPE=Basic          variable  (or the BBS_PAT secret)
+SSH_USER                     variable
+SSH_PRIVATE_KEY              secret    (or the SSH_PRIVATE_KEY_PATH variable on a self-hosted runner)
