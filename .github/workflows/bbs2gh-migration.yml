@@ -729,8 +729,8 @@ jobs:
   #     runner_label: ${{ inputs.runner_label }}
   #     lfs_max_concurrent: ${{ inputs.lfs_max_concurrent }}
   
-      migrate_lfs_objects: ${{ inputs.migrate_lfs_repos == 'true' && needs.scan.outputs.lfs_repos != '0' }}
-      migrate_large_files: ${{ inputs.migrate_large_file_repos == 'true' && needs.scan.outputs.large_file_repos != '0' }}
-      large_file_threshold_mb: ${{ inputs.large_file_threshold_mb }}
-      large_file_convert_above_mb: ${{ inputs.large_file_convert_above_mb }}
-    secrets: inherit
+    #   migrate_lfs_objects: ${{ inputs.migrate_lfs_repos == 'true' && needs.scan.outputs.lfs_repos != '0' }}
+    #   migrate_large_files: ${{ inputs.migrate_large_file_repos == 'true' && needs.scan.outputs.large_file_repos != '0' }}
+    #   large_file_threshold_mb: ${{ inputs.large_file_threshold_mb }}
+    #   large_file_convert_above_mb: ${{ inputs.large_file_convert_above_mb }}
+    # secrets: inherit
