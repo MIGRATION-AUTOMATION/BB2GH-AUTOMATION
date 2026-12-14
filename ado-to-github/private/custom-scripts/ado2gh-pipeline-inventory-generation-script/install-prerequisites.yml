@@ -1,0 +1,69 @@
+# Copyright (c) 2026 Microsoft
+# Contributors: Pinaki Ghatak
+#
+# Reusable step template: installs curl, jq, GitHub CLI, and the gh-ado2gh extension.
+# Each tool is only installed if not already present (idempotent).
+#
+# Usage:
+#   steps:
+#     - template: install-prerequisites.yml
+#       parameters:
+#         ghToken: $(GH_PAT)
+
+parameters:
+  - name: ghToken
+    type: string
+
+steps:
+  - task: Bash@3
+    displayName: 'Install bash prerequisites'
+    inputs:
+      targetType: inline
+      script: |
+        set -euo pipefail
+
+        needs_curl=0
+        needs_jq=0
+        needs_gh=0
+
+        command -v curl >/dev/null 2>&1 || needs_curl=1
+        command -v jq >/dev/null 2>&1 || needs_jq=1
+        command -v gh >/dev/null 2>&1 || needs_gh=1
+
+        if [ "$needs_curl" -eq 1 ] || [ "$needs_jq" -eq 1 ] || [ "$needs_gh" -eq 1 ]; then
+          echo "Updating apt packages..."
+          sudo apt-get update -q
+          echo "Installing prerequisites..."
+          sudo apt install -y curl ca-certificates gnupg lsb-release
+        fi
+
+        if [ "$needs_jq" -eq 1 ]; then
+          echo "Installing jq..."
+          sudo apt install -y jq
+        fi
+        echo "jq ready: $(jq --version)"
+
+        if [ "$needs_gh" -eq 1 ]; then
+          echo "Installing GitHub CLI..."
+          curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg |
+            sudo dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg
+          sudo chmod go+r /usr/share/keyrings/githubcli-archive-keyring.gpg
+
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" |
+            sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
+
+          sudo apt-get update -q
+          sudo apt install -y gh
+        fi
+        echo "GitHub CLI ready:"
+        gh --version
+
+        if ! gh extension list | grep -q '^github/gh-ado2gh\b'; then
+          echo "Installing gh-ado2gh extension..."
+          gh extension install github/gh-ado2gh
+        fi
+
+        echo "gh-ado2gh extension ready:"
+        gh extension list
+    env:
+      GH_TOKEN: ${{ parameters.ghToken }}

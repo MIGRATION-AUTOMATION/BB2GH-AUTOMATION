@@ -1,0 +1,2 @@
+org,teamproject,repo,pipeline,url,serviceConnection,github_org,github_repo
+MSContosoDemo,ADO2GH-DEMO,java-app,\java-app,https://dev.azure.com/MsContosoDemo/ADO2GH-Demo/_build?definitionId=3,709df93d-078f-4721-a9b3-14cf0ba9e62e,kcghacnt,java-app-ghdr8

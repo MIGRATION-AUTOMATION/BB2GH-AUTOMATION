@@ -1,0 +1,60 @@
+# Documentation for ACL policy: https://aka.ms/gim/docs/policy/acl
+
+name: Access control list
+description: List of teams and their permission levels
+resource: repository
+where:
+configuration:
+  manageAccess:
+  - member: petroulap
+    role: Maintain
+  - member: v-skhadtare
+    role: Maintain
+  - member: v-rakandaswa
+    role: Maintain
+  - member: v-naveenjain
+    role: Maintain
+  - member: v-selvanse
+    role: Maintain
+  - member: v-debarsdas
+    role: Maintain
+  - member: ramangip
+    role: Maintain
+  - member: sadeeshp
+    role: Maintain
+  - member: v-syellina
+    role: Maintain
+  - member: v-svejendla
+    role: Maintain
+  - member: v-ynaik
+    role: Maintain
+  - member: v-pauljm
+    role: Maintain
+  - member: vcherukuri
+    role: Maintain
+  - member: v-syedmoi
+    role: Maintain
+  - member: v-musandeep
+    role: Maintain
+  - member: v-kartchandr
+    role: Maintain
+  - member: v-rajatothu
+    role: Maintain
+  - member: v-biradarm
+    role: Maintain  
+  - member: v-saikalva
+    role: Maintain  
+  - member: v-aliakseim
+    role: Maintain  
+  - member: v-rbh
+    role: Maintain  
+  - member: v-papagrawal
+    role: Maintain  
+  - member: v-alainca
+    role: Maintain  
+  - member: v-edgardoo
+    role: Maintain
+  - member: v-vuppala
+    role: Maintain    
+  - member: v-rorosario
+    role: Maintain  

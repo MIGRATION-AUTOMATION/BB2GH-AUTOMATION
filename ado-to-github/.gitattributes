@@ -1,0 +1,36 @@
+# Default behavior: auto normalize text files
+* text=auto
+
+# --- Bash scripts (must stay LF for Linux/CI environments) ---
+*.sh text eol=lf
+
+# --- PowerShell scripts (Windows-friendly) ---
+*.ps1 text eol=crlf
+
+# --- YAML files (used in pipelines – keep LF) ---
+*.yml text eol=lf
+*.yaml text eol=lf
+
+# --- JSON (portable, safer as LF) ---
+*.json text eol=lf
+
+# --- Markdown / Docs ---
+*.md text eol=lf
+
+# --- Docker / pipeline-related ---
+Dockerfile text eol=lf
+
+# --- Shell configs ---
+*.env text eol=lf
+
+# --- Windows batch (if any) ---
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+# --- Binary files (never modify line endings) ---
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.zip binary
+*.exe binary

@@ -1,0 +1,736 @@
+name: bbs2gh-migration
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "GitHub Environment holding the secrets & variables. No required reviewers."
+        required: true
+        default: 'bbs-migration'
+        type: string
+      approval_environment:
+        description: "GitHub Environment with required reviewers that gates the migration. Holds nothing else."
+        required: true
+        default: 'bbs-migration-approval'
+        type: string
+      max_concurrent:
+        description: "Maximum concurrent migrations (1-10; the tool supports up to 10)"
+        required: false
+        default: '10'
+        type: choice
+        options: ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10']
+      verbose:
+        description: Enable verbose logging (sets VERBOSE=1 and uploads *.log artifacts if produced)
+        required: false
+        default: false
+        type: boolean
+      runner_label:
+        description: 'Runner label to run on (e.g. ubuntu-24.04, or your self-hosted runner label). For multiple labels pass a JSON array, e.g. ["self-hosted","bbs"]; for a runner group a JSON object, e.g. {"group":"migration-runners","labels":["linux"]}.'
+        required: false
+        default: ubuntu-24.04
+        type: string
+      run_pre_validation:
+        description: "Run Stage 0: pre-migration checks (open PRs)"
+        required: true
+        default: 'true'
+        type: choice
+        options: ['true', 'false']
+      run_migration:
+        description: "Run Stage 1: migration"
+        required: true
+        default: 'true'
+        type: choice
+        options: ['true', 'false']
+      run_post_validation:
+        description: "Run Stage 2: post-migration validation"
+        required: true
+        default: 'true'
+        type: choice
+        options: ['true', 'false']
+      detect_lfs_repos:
+        description: "Detect Git LFS repos (lfs-repos.csv, or detected from repos.csv) and report them. With migrate_lfs_repos=false they are skipped and not migrated. Shows the Git LFS / large files stage."
+        required: true
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
+      migrate_lfs_repos:
+        description: "Migrate Git LFS repos and copy their LFS objects (turns LFS detection on)."
+        required: true
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
+      skip_large_file_repos:
+        description: "Skip repos with files >= large_file_threshold_mb in Migration (found by the repository scan on every run). false = attempt them (gh bbs2gh rejects files >= 400 MiB; see the migration logs)."
+        required: true
+        default: 'true'
+        type: choice
+        options: ['true', 'false']
+      # migrate_large_file_repos:
+      #   description: "Migrate large-file repos by converting large files to Git LFS (REWRITES HISTORY, SHAs change; separate approval). They are skipped by Migration either way."
+      #   required: true
+      #   default: 'false'
+      #   type: choice
+      #   options: ['false', 'true']
+      lfs_max_concurrent:
+        description: "Maximum concurrent Git LFS / large-file repo migrations (1-10)"
+        required: false
+        default: '2'
+        type: choice
+        options: ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10']
+      large_file_threshold_mb:
+        description: "A repo is a large-file repo if any file in its history is at least this size (MB)"
+        required: false
+        default: '400'
+        type: string
+      # large_file_convert_above_mb:
+      #   description: "In large-file repos, convert every file above this size (MB, max 100) to Git LFS"
+      #   required: false
+      #   default: '100'
+      #   type: string
+
+permissions: {}
+
+env:
+  DETECT_LFS: ${{ inputs.detect_lfs_repos == 'true' || inputs.migrate_lfs_repos == 'true' }}
+  SKIP_LARGE: ${{ inputs.skip_large_file_repos == 'true' || inputs.migrate_large_file_repos == 'true' }}
+
+jobs:
+  # Fails the run before anything else starts if a required variable/secret is missing,
+  # malformed or rejected, so no stage runs half-configured. All problems are listed at once.
+  config:
+    name: Validate configuration
+    permissions:
+      contents: read
+      actions: read  # read the approval environment's protection rules
+    runs-on: &runner ${{ (startsWith(inputs.runner_label, '[') || startsWith(inputs.runner_label, '{')) && fromJson(inputs.runner_label) || inputs.runner_label }}
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 15
+    outputs:
+      bbs_base_url: ${{ steps.check.outputs.bbs_base_url }}
+      target_api_url: ${{ steps.check.outputs.target_api_url }}
+      gh_host: ${{ steps.check.outputs.gh_host }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup tools
+        uses: ./.github/actions/setup-tools
+
+      - name: Validate inputs, variables and secrets
+        id: check
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ENVIRONMENT_NAME: ${{ inputs.environment }}
+          APPROVAL_ENVIRONMENT: ${{ inputs.approval_environment }}
+          RUN_PRE_VALIDATION: ${{ inputs.run_pre_validation }}
+          RUN_MIGRATION: ${{ inputs.run_migration }}
+          RUN_POST_VALIDATION: ${{ inputs.run_post_validation }}
+          MIGRATE_LFS_REPOS: ${{ inputs.migrate_lfs_repos }}
+          MIGRATE_LARGE_FILE_REPOS: ${{ inputs.migrate_large_file_repos }}
+          LARGE_FILE_THRESHOLD_MB: ${{ inputs.large_file_threshold_mb }}
+          LARGE_FILE_CONVERT_ABOVE_MB: ${{ inputs.large_file_convert_above_mb }}
+          BBS_BASE_URL: ${{ vars.BBS_BASE_URL }}
+          BBS_AUTH_TYPE: ${{ vars.BBS_AUTH_TYPE }}
+          BBS_USERNAME: ${{ vars.BBS_USERNAME }}
+          BBS_PASSWORD: ${{ secrets.BBS_PASSWORD }}
+          BBS_PAT: ${{ secrets.BBS_PAT }}
+          BBS_DISABLE_SSL_VERIFY: ${{ vars.BBS_DISABLE_SSL_VERIFY }}
+          BBS_SSH_PORT: ${{ vars.BBS_SSH_PORT }}
+          SSH_USER: ${{ vars.SSH_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_PRIVATE_KEY_PATH: ${{ vars.SSH_PRIVATE_KEY_PATH }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          TARGET_API_URL: ${{ vars.TARGET_API_URL }}
+          AZURE_STORAGE_CONNECTION_STRING: ${{ secrets.AZURE_STORAGE_CONNECTION_STRING }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_BUCKET_NAME: ${{ secrets.AWS_BUCKET_NAME }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+        run: bash ./scripts/bash/validate_config.sh --csv repos.csv
+
+  prechecks:
+    name: Pre-check
+    permissions:
+      contents: read
+    needs: [config]
+    if: ${{ inputs.run_pre_validation == 'true' }}
+    runs-on: *runner
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 50400
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup tools
+        uses: ./.github/actions/setup-tools
+
+      - name: Run prechecks (0_prechecks.sh)
+        shell: bash
+        env:
+          BBS_BASE_URL: ${{ needs.config.outputs.bbs_base_url }}
+          BBS_PAT: ${{ secrets.BBS_PAT }}
+          BBS_AUTH_TYPE: ${{ vars.BBS_AUTH_TYPE }}
+          BBS_USERNAME: ${{ vars.BBS_USERNAME }}
+          BBS_PASSWORD: ${{ secrets.BBS_PASSWORD }}
+          BBS_DISABLE_SSL_VERIFY: ${{ vars.BBS_DISABLE_SSL_VERIFY }}
+          RUN_LARGE_FILE_SCAN: 'false'
+        run: bash ./scripts/bash/0_prechecks.sh -c "$GITHUB_WORKSPACE/repos.csv"
+
+      - name: Write pre-check summary
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          out_csv=$(ls -1t bbs_pr_validation_output-*.csv 2>/dev/null | head -n 1 || true)
+          pr_md=$(ls -1t bbs_open_prs-*.md 2>/dev/null | head -n 1 || true)
+          {
+            echo "**🔎 Pre-check Summary**"
+            echo
+            if [[ -z "$out_csv" ]]; then
+              echo "⚠️ No pre-check output CSV found."
+              exit 0
+            fi
+            total=$(awk -F',' 'NR>1 {c++} END{print c+0}' "$out_csv")
+            ready=$(awk -F',' 'NR>1 && $7=="true" {c++} END{print c+0}' "$out_csv")
+            with_prs=$(awk -F',' 'NR>1 && $5 ~ /^[0-9]+$/ && $5+0 > 0 {c++} END{print c+0}' "$out_csv")
+            open_prs=$(awk -F',' 'NR>1 && $5 ~ /^[0-9]+$/ {s+=$5} END{print s+0}' "$out_csv")
+            echo "- **Total repos checked**: $total"
+            echo "- **Ready to migrate**: ✅ $ready"
+            echo "- **Open PRs**: $open_prs in $with_prs repo(s) (informational: pull requests are not migrated, so merge or close them first)"
+            echo
+            echo "| Project Key | Repo | Open PRs | Ready |"
+            echo "|-|-|-|-|"
+            awk -F',' 'NR>1 {
+              prs = ($5 ~ /^[0-9]+$/ && $5+0 > 0 && $9 != "") ? sprintf("[%s](%s)", $5, $9) : $5;
+              printf("| `%s` | `%s` | %s | %s |\n", $1, $3, prs, ($7=="true" ? "✅" : "⏭️ skipped"));
+            }' "$out_csv"
+            if [[ -n "$pr_md" ]]; then
+              max=300
+              rows=$(( $(wc -l < "$pr_md") - 2 ))
+              echo
+              echo "**🔀 Open pull requests**"
+              echo
+              head -n $(( max + 2 )) "$pr_md"
+              if (( rows > max )); then
+                echo
+                echo "…and $(( rows - max )) more — see \`$(basename "${pr_md%.md}").csv\` in the \`bbs-prechecks-${GITHUB_RUN_ID}\` artifact."
+              fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload prechecks output
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bbs-prechecks-${{ github.run_id }}
+          path: |
+            bbs_pr_validation_output-*.csv
+            bbs_open_prs-*.csv
+            bbs_open_prs-*.md
+          retention-days: 30
+          if-no-files-found: warn
+
+  scan:
+    name: Repository scan
+    permissions:
+      contents: read
+    needs: [config]
+    runs-on: *runner
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 50400
+    outputs:
+      lfs_repos: ${{ steps.lfs.outputs.lfs_repos }}
+      large_file_repos: ${{ steps.large.outputs.large_file_repos }}
+    env:
+      BBS_BASE_URL: ${{ needs.config.outputs.bbs_base_url }}
+      BBS_PAT: ${{ secrets.BBS_PAT }}
+      BBS_AUTH_TYPE: ${{ vars.BBS_AUTH_TYPE }}
+      BBS_USERNAME: ${{ vars.BBS_USERNAME }}
+      BBS_PASSWORD: ${{ secrets.BBS_PASSWORD }}
+      BBS_DISABLE_SSL_VERIFY: ${{ vars.BBS_DISABLE_SSL_VERIFY }}
+      THRESHOLD_MB: ${{ inputs.large_file_threshold_mb }}
+      SCAN_DIR: ${{ github.workspace }}/repo-scan  # every scan output lands here, uploaded as one flat artifact
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup tools
+        uses: ./.github/actions/setup-tools
+
+      - name: Repository size report and large-file repos
+        id: large
+        shell: bash
+        env:
+          IN_MIGRATE_LARGE_FILE_REPOS: ${{ inputs.migrate_large_file_repos }}
+        run: |
+          set -euo pipefail
+          count_rows() { tr -d '\r' < "$1" | awk 'NR>1 && $0 ~ /[^,"[:space:]]/ {c++} END{print c+0}'; }
+          mkdir -p "$SCAN_DIR" && cd "$SCAN_DIR"
+          bash "$GITHUB_WORKSPACE"/scripts/bash/4_large_file_migration.sh --detect --csv "$GITHUB_WORKSPACE/repos.csv" --threshold-mb "$THRESHOLD_MB"
+          sizes=$(ls -1t repo-size-report-*.csv | head -n 1)
+
+          supplied="$GITHUB_WORKSPACE/large-file-repos.csv"
+          if [[ -f "$supplied" && "$(count_rows "$supplied")" -gt 0 ]]; then
+            source="large-file-repos.csv (customer-supplied)"; reason="is listed in large-file-repos.csv"
+            mkdir -p supplied && (cd supplied && bash "$GITHUB_WORKSPACE"/scripts/bash/4_large_file_migration.sh --list-only --csv "$supplied")
+            rm -f large-file-repos-*.csv && mv supplied/large-file-repos-*.csv . && rmdir supplied
+          else
+            source="found by the scan (files >= ${THRESHOLD_MB} MB)"; reason="has files >= ${THRESHOLD_MB} MB"
+          fi
+          list=$(ls -1t large-file-repos-*.csv | head -n 1)
+          count=$(count_rows "$list")
+          echo "large_file_repos=$count" >> "$GITHUB_OUTPUT"
+
+          if [[ "$SKIP_LARGE" != "true" ]]; then
+            action="skip_large_file_repos=false: Migration will attempt it and gh bbs2gh will likely reject it - see the migration logs"
+            action_all="\`skip_large_file_repos=false\`: Migration attempts them and \`gh bbs2gh\` will likely reject them — see the migration logs"
+          elif [[ "${IN_MIGRATE_LARGE_FILE_REPOS}" == "true" ]]; then
+            action="Migration will skip it (Skipped - Large Files); the Large-file Migration job migrates it after approval"
+            action_all="Migration skips them (\`Skipped - Large Files\`); the **Large-file Migration** job migrates them after approval"
+          else
+            action="Migration will skip it (Skipped - Large Files) and it will not be migrated"
+            action_all="Migration skips them (\`Skipped - Large Files\`) and they are not migrated"
+          fi
+          awk -F',' 'NR>1 && $0 ~ /[^,"[:space:]]/ { for(i=1;i<=NF;i++) gsub(/"/,"",$i); print $1 "/" $3 }' "$list" | while read -r r; do
+            echo "::warning title=Large-file repository::${r} ${reason}. Remove it from repos.csv. ${action}."
+          done
+
+          {
+            echo "**🐘 Large-file repositories** (files >= ${THRESHOLD_MB} MB): $count — $source"
+            echo
+            if (( count > 0 )); then
+              echo "**Remove these repos from \`repos.csv\`.** If they stay: $action_all."
+              echo
+              echo "| Project Key | Repo | GitHub Org | GitHub Repo |"
+              echo "|-|-|-|-|"
+              awk -F',' 'NR>1 && $0 ~ /[^,"[:space:]]/ { for(i=1;i<=NF;i++) gsub(/"/,"",$i); printf("| `%s` | `%s` | `%s` | `%s` |\n", $1, $3, $4, $5) }' "$list"
+              echo
+            fi
+            report=$(ls -1t large-file-report-*.csv 2>/dev/null | head -n 1 || true)
+            if [[ -n "$report" ]]; then
+              errors=$(awk -F',' 'NR>1 && $6=="error" {n++} END{print n+0}' "$report")
+              if (( errors > 0 )); then echo "⚠️ $errors repo(s) could not be scanned — see \`$report\` in the artifact."; echo; fi
+            fi
+            echo "**📏 Repository size report** (\`$sizes\` in the \`repo-scan-${GITHUB_RUN_ID}\` artifact; \`>=\` = at least, files of ${THRESHOLD_MB} MB or more are not downloaded)"
+            echo
+            echo "| Repo | Clone MB | Commits | Branches / Tags | Files (total MB) | Largest file | > 100 MB | Largest commit MB | Warnings |"
+            echo "|-|-|-|-|-|-|-|-|-|"
+            awk -F',' 'NR>1 {
+              for(i=1;i<=NF;i++) gsub(/"/,"",$i);
+              if ($7 == "") { printf("| `%s/%s` | | | | | | | | %s |\n", $1, $2, $23); next }
+              printf("| `%s/%s` | %s | %s | %s / %s | %s (%s) | `%s` (%s MB) | %s | %s | %s |\n", $1, $2, $6, $7, $9, $10, $12, $13, $15, $14, $16, $18, ($22 == "" ? "✅" : "⚠️ " $22));
+            }' "$sizes"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Detect Git LFS repos
+        id: lfs
+        if: ${{ env.DETECT_LFS == 'true' }}
+        shell: bash
+        env:
+          IN_MIGRATE_LFS_REPOS: ${{ inputs.migrate_lfs_repos }}
+        run: |
+          set -euo pipefail
+          count_rows() { tr -d '\r' < "$1" | awk 'NR>1 && $0 ~ /[^,"[:space:]]/ {c++} END{print c+0}'; }
+          mkdir -p "$SCAN_DIR" && cd "$SCAN_DIR"
+          supplied="$GITHUB_WORKSPACE/lfs-repos.csv"
+          if [[ -f "$supplied" && "$(count_rows "$supplied")" -gt 0 ]]; then
+            source="lfs-repos.csv (customer-supplied)"
+            tr -d '\r' < "$supplied" > "lfs-repos-$(date +'%Y%m%d-%H%M%S').csv"
+          else
+            source="detected from repos.csv"
+            bash "$GITHUB_WORKSPACE"/scripts/bash/3_lfs_migration.sh --detect --csv "$GITHUB_WORKSPACE/repos.csv"
+          fi
+          list=$(ls -1t lfs-repos-*.csv | head -n 1)
+          count=$(count_rows "$list")
+          echo "lfs_repos=$count" >> "$GITHUB_OUTPUT"
+          if [[ "${IN_MIGRATE_LFS_REPOS}" == "true" ]]; then
+            action="migrated; the Git LFS Migration job copies its LFS objects afterwards"
+          else
+            action="Migration will skip it (Skipped - Git LFS) because migrate_lfs_repos=false"
+          fi
+          awk -F',' 'NR>1 && $0 ~ /[^,"[:space:]]/ { for(i=1;i<=NF;i++) gsub(/"/,"",$i); print $1 "/" $3 }' "$list" | while read -r r; do
+            echo "::warning title=Git LFS repository::${r} uses Git LFS: ${action}."
+          done
+          {
+            echo "**🧬 Git LFS repositories**: $count — $source"
+            echo
+            if (( count > 0 )); then
+              echo "These repos are $action."
+              echo
+              echo "| Project Key | Repo | GitHub Org | GitHub Repo |"
+              echo "|-|-|-|-|"
+              awk -F',' 'NR>1 && $0 ~ /[^,"[:space:]]/ { for(i=1;i<=NF;i++) gsub(/"/,"",$i); printf("| `%s` | `%s` | `%s` | `%s` |\n", $1, $3, $4, $5) }' "$list"
+              echo
+            fi
+            report=$(ls -1t lfs-detection-report-*.csv 2>/dev/null | head -n 1 || true)
+            if [[ -n "$report" ]]; then
+              errors=$(awk -F',' 'NR>1 && $7=="error" {n++} END{print n+0}' "$report")
+              if (( errors > 0 )); then echo "⚠️ $errors repo(s) could not be checked — see \`$report\` in the artifact."; echo; fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload scan results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: repo-scan-${{ github.run_id }}
+          path: ${{ env.SCAN_DIR }}/*.csv
+          retention-days: 90
+          if-no-files-found: warn
+
+  approval:
+    name: Approve migration
+    permissions: {}
+    runs-on: *runner
+    timeout-minutes: 50400
+    needs: [prechecks, scan]
+    if: ${{ always()
+      && inputs.run_migration == 'true'
+      && needs.scan.result == 'success'
+      && (needs.prechecks.result == 'success' || (needs.prechecks.result == 'skipped' && inputs.run_pre_validation == 'false')) }}
+    environment: ${{ inputs.approval_environment }}
+    steps:
+      - name: Approved
+        shell: bash
+        run: echo "Migration approved - proceeding."
+
+  migrate:
+    name: Migration
+    permissions:
+      contents: read
+    runs-on: *runner
+    timeout-minutes: 50400
+    needs: [config, approval]
+    if: ${{ always() && needs.approval.result == 'success' }}
+    environment: ${{ inputs.environment }}
+    env:
+      BBS_BASE_URL: ${{ needs.config.outputs.bbs_base_url }}
+      TARGET_API_URL: ${{ needs.config.outputs.target_api_url }}
+      GH_HOST: ${{ needs.config.outputs.gh_host }}
+      VERBOSE: ${{ inputs.verbose && '1' || '0' }}
+      RUN_DIR: ${{ github.workspace }}/bbs2gh-run
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup tools
+        uses: ./.github/actions/setup-tools
+        with:
+          gh: 'true'
+          gh-version: ${{ vars.GH_CLI_VERSION }}
+
+      - name: Install gh-bbs2gh extension
+        shell: bash
+        env:
+          # The extension comes from github.com; anonymous access avoids 401s with Data Residency tokens.
+          GH_TOKEN: ''
+          GH_HOST: github.com
+        run: |
+          set -euo pipefail
+          if gh bbs2gh --version >/dev/null 2>&1; then
+            gh extension upgrade gh-bbs2gh || true
+          else
+            gh extension install https://github.com/github/gh-bbs2gh
+          fi
+          gh bbs2gh --version
+
+      - name: Download repository scan results
+        uses: actions/download-artifact@v8
+        with:
+          name: repo-scan-${{ github.run_id }}
+          path: ${{ runner.temp }}/bbs2gh-scan
+
+      - name: Prepare repos.csv and skip-lists
+        shell: bash
+        env:
+          IN_MIGRATE_LARGE_FILE_REPOS: ${{ inputs.migrate_large_file_repos }}
+          IN_MIGRATE_LFS_REPOS: ${{ inputs.migrate_lfs_repos }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUN_DIR"
+          # Remove CRLF, a UTF-8 BOM and spaces after commas (Excel-saved CSVs)
+          sed -i 's/\r$//; s/, */,/g; 1s/^\xEF\xBB\xBF//' repos.csv
+          echo "repos.csv header: $(head -n 1 repos.csv)"
+
+          count_rows() { awk 'NR>1 && $0 ~ /[^,"[:space:]]/ {c++} END{print c+0}' "$1"; }
+          list=$(ls -1t "$RUNNER_TEMP"/bbs2gh-scan/large-file-repos-*.csv | head -n 1)
+          if [[ "$SKIP_LARGE" != "true" ]]; then
+            echo "::notice::skip_large_file_repos=false: $(count_rows "$list") large-file repo(s) will be attempted (gh bbs2gh is expected to reject them)."
+            echo "LARGE_FILE_REPOS_CSV=/dev/null" >> "$GITHUB_ENV"
+          elif [[ "${IN_MIGRATE_LARGE_FILE_REPOS}" == "true" ]]; then
+            echo "::notice::$(count_rows "$list") large-file repo(s) will be skipped here and migrated by the Large-file Migration job."
+            echo "LARGE_FILE_REPOS_CSV=$list" >> "$GITHUB_ENV"
+          else
+            echo "::notice::$(count_rows "$list") large-file repo(s) will be skipped and NOT migrated (migrate_large_file_repos=false)."
+            echo "LARGE_FILE_REPOS_CSV=$list" >> "$GITHUB_ENV"
+          fi
+
+          if [[ "$DETECT_LFS" == "true" && "${IN_MIGRATE_LFS_REPOS}" != "true" ]]; then
+            lfs_list=$(ls -1t "$RUNNER_TEMP"/bbs2gh-scan/lfs-repos-*.csv | head -n 1)
+            echo "::notice::$(count_rows "$lfs_list") Git LFS repo(s) will be skipped and NOT migrated (migrate_lfs_repos=false)."
+            echo "LFS_REPOS_CSV=$lfs_list" >> "$GITHUB_ENV"
+          fi
+
+      - name: Run migration (1_migration.sh)
+        shell: bash
+        working-directory: ${{ env.RUN_DIR }}
+        env:
+          # The script authenticates with a stored token in a clean GH_CONFIG_DIR (works for
+          # Data Residency hosts), not with GH_TOKEN from the environment.
+          GH_TOKEN: ''
+          GH_PAT: ${{ secrets.GH_PAT }}
+          BBS_USERNAME: ${{ vars.BBS_USERNAME }}
+          BBS_PASSWORD: ${{ secrets.BBS_PASSWORD }}
+          BBS_DISABLE_SSL_VERIFY: ${{ vars.BBS_DISABLE_SSL_VERIFY }}
+          BITBUCKET_HOME: ${{ vars.BITBUCKET_HOME }}
+          BBS_SHARED_HOME: ${{ vars.BBS_SHARED_HOME }}
+          BBS_SSH_PORT: ${{ vars.BBS_SSH_PORT }}
+          BBS_ARCHIVE_DOWNLOAD_HOST: ${{ vars.BBS_ARCHIVE_DOWNLOAD_HOST }}
+          BBS_CLEANUP_ARCHIVE: ${{ vars.BBS_CLEANUP_ARCHIVE }}
+          SSH_USER: ${{ vars.SSH_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_PRIVATE_KEY_PATH: ${{ vars.SSH_PRIVATE_KEY_PATH }}
+          AZURE_STORAGE_CONNECTION_STRING: ${{ secrets.AZURE_STORAGE_CONNECTION_STRING }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_BUCKET_NAME: ${{ secrets.AWS_BUCKET_NAME }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          IN_MAX_CONCURRENT: ${{ inputs.max_concurrent }}
+        run: |
+          set -euo pipefail
+          export GH_CONFIG_DIR="$RUNNER_TEMP/gh-dr"
+          rm -rf "$GH_CONFIG_DIR" && mkdir -p "$GH_CONFIG_DIR"
+          echo "$GH_PAT" | gh auth login --hostname "$GH_HOST" --with-token
+          gh auth status --hostname "$GH_HOST"
+
+          bash "$GITHUB_WORKSPACE"/scripts/bash/1_migration.sh \
+            --csv "$GITHUB_WORKSPACE/repos.csv" \
+            --max-concurrent "${IN_MAX_CONCURRENT}" \
+            --target-api-url "${TARGET_API_URL}"
+
+      - name: Upload migration logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: migration-logs-${{ github.run_id }}
+          path: |
+            ${{ env.RUN_DIR }}/migration-*.txt
+            ${{ env.RUN_DIR }}/*.log
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Upload migration output CSV
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: migration-output-csv-${{ github.run_id }}
+          path: ${{ env.RUN_DIR }}/repo_migration_output-*.csv
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Write migration step summary
+        if: always()
+        shell: bash
+        env:
+          IN_MIGRATE_LARGE_FILE_REPOS: ${{ inputs.migrate_large_file_repos }}
+          IN_MIGRATE_LFS_REPOS: ${{ inputs.migrate_lfs_repos }}
+        run: |
+          set -euo pipefail
+          out_csv=$(ls -1t "$RUN_DIR"/repo_migration_output-*.csv 2>/dev/null | head -n 1 || true)
+          cleaned=$(cat "$RUN_DIR"/migration-*.txt 2>/dev/null | grep -c '\[CLEANUP\] Deleted export archive' || true)
+          not_cleaned=$(cat "$RUN_DIR"/migration-*.txt 2>/dev/null | grep -c '\[WARNING\] Archive cleanup' || true)
+
+          {
+            echo "**📦 Migration Summary**"
+            echo
+            if [[ -z "$out_csv" || ! -f "$out_csv" ]]; then
+              echo "⚠️ No migration output CSV found."
+            else
+              total=$(awk -F',' 'NR>1 {c++} END{print c+0}' "$out_csv")
+              succeeded=$(awk -F',' 'NR>1 {gsub(/"/, "", $7); if ($7=="Success") c++} END{print c+0}' "$out_csv")
+              failed=$(awk -F',' 'NR>1 {gsub(/"/, "", $7); if ($7=="Failure") c++} END{print c+0}' "$out_csv")
+              skipped=$(awk -F',' 'NR>1 {gsub(/"/, "", $7); if ($7 ~ /^Skipped/) c++} END{print c+0}' "$out_csv")
+
+              echo "- **Total repos**: $total"
+              echo "- **Migrated**: ✅ $succeeded"
+              echo "- **Failed**: $( [[ "$failed" -gt 0 ]] && echo "❌ $failed" || echo "0" )"
+              echo "- **Skipped (large files / Git LFS)**: $( [[ "$skipped" -gt 0 ]] && echo "⏭️ $skipped" || echo "0" )"
+              echo "- **Export archives deleted from Bitbucket**: $cleaned$( [[ "$not_cleaned" -gt 0 ]] && echo " (⚠️ $not_cleaned not deleted — see the warnings and migration logs)" )"
+              echo
+              echo "**Repo-wise Results**"
+              echo
+              echo "| Project Key | BBS Repo | GitHub Org | GitHub Repo | Status | Log |"
+              echo "|-|-|-|-|-|-|"
+              awk -F',' 'NR>1 {
+                for(i=1;i<=NF;i++) gsub(/"/,"",$i);
+                mark=($7=="Success"?"✅":($7 ~ /^Skipped/?"⏭️":"❌"));
+                printf("| `%s` | `%s` | `%s` | `%s` | %s %s | `%s` |\n",
+                  $1, $3, $4, $5, mark, $7, $8);
+              }' "$out_csv"
+
+              if [[ "$skipped" -gt 0 ]]; then
+                echo
+                echo "**⏭️ Skipped repos**"
+                echo
+                if [[ "${IN_MIGRATE_LARGE_FILE_REPOS}" == "true" ]]; then
+                  echo "- \`Skipped - Large Files\`: migrated by the **Large-file Migration** job after its approval."
+                else
+                  echo "- \`Skipped - Large Files\`: **not migrated** (\`migrate_large_file_repos=false\`). Remove them from \`repos.csv\`."
+                fi
+                if [[ "$DETECT_LFS" == "true" && "${IN_MIGRATE_LFS_REPOS}" != "true" ]]; then
+                  echo "- \`Skipped - Git LFS\`: **not migrated** (\`migrate_lfs_repos=false\`)."
+                fi
+              fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  validate:
+    name: Post-migration Validation
+    permissions:
+      contents: read
+    runs-on: *runner
+    timeout-minutes: 50400
+    needs: [config, migrate]
+    environment: ${{ inputs.environment }}
+    if: ${{ always()
+      && inputs.run_post_validation == 'true'
+      && needs.config.result == 'success'
+      && (needs.migrate.result == 'success' || (needs.migrate.result == 'skipped' && inputs.run_migration == 'false')) }}
+    env:
+      BBS_BASE_URL: ${{ needs.config.outputs.bbs_base_url }}
+      GH_HOST: ${{ needs.config.outputs.gh_host }}
+      VALIDATE_DIR: ${{ github.workspace }}/bbs2gh-validate
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download migration output CSV
+        continue-on-error: true  # absent when run_migration=false: all of repos.csv is validated
+        uses: actions/download-artifact@v8
+        with:
+          name: migration-output-csv-${{ github.run_id }}
+          path: ${{ runner.temp }}/bbs2gh-migrate-out
+
+      - name: Build CSV of successfully migrated repos
+        id: filter-csv
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$VALIDATE_DIR"
+          filtered="$VALIDATE_DIR/repos-validated.csv"
+          mapfile -t mig_csvs < <(ls -1 "$RUNNER_TEMP"/bbs2gh-migrate-out/repo_migration_output-*.csv 2>/dev/null || true)
+          if [[ "${#mig_csvs[@]}" -eq 0 ]]; then
+            echo "::warning::No migration output CSV found — validating every repo in repos.csv"
+            tr -d '\r' < repos.csv | grep -v '^[[:space:]]*$' > "$filtered"
+          else
+            head -n 1 repos.csv | tr -d '\r' > "$filtered"
+            # Keep rows whose Migration_Status (column 7) is Success
+            for c in "${mig_csvs[@]}"; do
+              tr -d '\r' < "$c" | awk -F',' 'NR>1 && NF>=6 { gsub(/"/, "", $7); if ($7=="Success") print $1","$2","$3","$4","$5","$6 }'
+            done | grep -v '^[[:space:]]*$' | sort -u >> "$filtered" || true
+          fi
+          count=$(awk 'NR>1' "$filtered" | wc -l | tr -d ' ')
+          echo "Repos to validate: $count"
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          echo "filtered_csv=$filtered" >> "$GITHUB_OUTPUT"
+
+      - name: Setup tools
+        if: steps.filter-csv.outputs.count != '0'
+        uses: ./.github/actions/setup-tools
+        with:
+          gh: 'true'
+          gh-version: ${{ vars.GH_CLI_VERSION }}
+
+      - name: Run validation (2_validation.sh)
+        if: steps.filter-csv.outputs.count != '0'
+        shell: bash
+        working-directory: ${{ env.VALIDATE_DIR }}
+        env:
+          GH_TOKEN: ''
+          GH_PAT: ${{ secrets.GH_PAT }}
+          BBS_PAT: ${{ secrets.BBS_PAT }}
+          BBS_AUTH_TYPE: ${{ vars.BBS_AUTH_TYPE }}
+          BBS_USERNAME: ${{ vars.BBS_USERNAME }}
+          BBS_PASSWORD: ${{ secrets.BBS_PASSWORD }}
+          BBS_DISABLE_SSL_VERIFY: ${{ vars.BBS_DISABLE_SSL_VERIFY }}
+          COMMIT_CHECK: ${{ vars.COMMIT_CHECK }}
+          FAIL_ON_VALIDATION_FAILURES: ${{ vars.FAIL_ON_VALIDATION_FAILURES }}
+          FILTERED_CSV: ${{ steps.filter-csv.outputs.filtered_csv }}
+        run: |
+          set -euo pipefail
+          export GH_CONFIG_DIR="$RUNNER_TEMP/gh-dr"
+          mkdir -p "$GH_CONFIG_DIR"
+          echo "$GH_PAT" | gh auth login --hostname "$GH_HOST" --with-token
+          gh auth status --hostname "$GH_HOST"
+
+          bash "$GITHUB_WORKSPACE"/scripts/bash/2_validation.sh -c "$FILTERED_CSV" -b "$BBS_BASE_URL"
+
+      - name: Write validation step summary
+        if: always()
+        shell: bash
+        env:
+          COUNT: ${{ steps.filter-csv.outputs.count }}
+        run: |
+          set -euo pipefail
+          md=$(ls -1t "$VALIDATE_DIR"/validation-summary-*.md 2>/dev/null | head -n 1 || true)
+          csv=$(ls -1t "$VALIDATE_DIR"/validation-summary-*.csv 2>/dev/null | head -n 1 || true)
+          {
+            echo "**🔍 Validation Summary**"
+            echo
+            if [[ "$COUNT" == "0" ]]; then
+              echo "ℹ️ No repositories were migrated successfully — nothing to validate."
+            elif [[ -z "$csv" ]]; then
+              echo "⚠️ No validation summary CSV found."
+            else
+              total=$(awk -F',' 'NR>1 {c++} END{print c+0}' "$csv")
+              passed=$(awk -F',' 'NR>1 && $7=="true" && $8=="true" && $9=="true" {c++} END{print c+0}' "$csv")
+              failed=$(( total - passed ))
+              echo "- **Total repos validated**: $total"
+              echo "- **Fully matching**: ✅ $passed"
+              echo "- **With discrepancies**: $( (( failed > 0 )) && echo "❌ $failed" || echo "0" )"
+              echo
+            fi
+            if [[ -n "$md" ]]; then
+              echo "**Repo-wise Results**"
+              echo
+              cat "$md"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload validation outputs
+        if: always() && steps.filter-csv.outputs.count != '0'
+        uses: actions/upload-artifact@v7
+        with:
+          name: validation-results-${{ github.run_id }}
+          path: |
+            ${{ env.VALIDATE_DIR }}/validation-log-*.txt
+            ${{ env.VALIDATE_DIR }}/validation-summary-*.csv
+            ${{ env.VALIDATE_DIR }}/validation-summary-*.md
+          retention-days: 30
+          if-no-files-found: warn
+
+  # gitlfs:
+  #   name: Git LFS / large files
+  #   permissions:
+  #     contents: read
+  #     actions: read
+  #   needs: [config, scan, migrate]
+  #   if: ${{ always()
+  #     && (inputs.detect_lfs_repos == 'true' || inputs.migrate_lfs_repos == 'true' || inputs.migrate_large_file_repos == 'true')
+  #     && needs.config.result == 'success'
+  #     && needs.scan.result == 'success'
+  #     && (needs.migrate.result == 'success' || (needs.migrate.result == 'skipped' && inputs.run_migration == 'false')) }}
+  #   uses: ./.github/workflows/bbs2gh-gitlfs.yml
+  #   with:
+  #     environment: ${{ inputs.environment }}
+  #     approval_environment: ${{ inputs.approval_environment }}
+  #     runner_label: ${{ inputs.runner_label }}
+  #     lfs_max_concurrent: ${{ inputs.lfs_max_concurrent }}
+  
+      migrate_lfs_objects: ${{ inputs.migrate_lfs_repos == 'true' && needs.scan.outputs.lfs_repos != '0' }}
+      migrate_large_files: ${{ inputs.migrate_large_file_repos == 'true' && needs.scan.outputs.large_file_repos != '0' }}
+      large_file_threshold_mb: ${{ inputs.large_file_threshold_mb }}
+      large_file_convert_above_mb: ${{ inputs.large_file_convert_above_mb }}
+    secrets: inherit

@@ -1,0 +1,123 @@
+name: Generate ADO Inventory
+
+on:
+  workflow_dispatch:
+    inputs:
+      ado_project:
+        description: 'ADO Team Project (leave empty for full org)'
+        required: false
+        type: string
+
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+
+    env:
+      ADO_ORG: ${{ secrets.ADO_ORG }}
+      ADO_PAT: ${{ secrets.ADO_PAT }}
+      GH_ORG: ${{ secrets.GH_ORG }}
+      SERVICE_CONNECTION_ID: ${{ secrets.SERVICE_CONNECTION_ID }}
+      GH_REPO_VISIBILITY: private
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Authenticate GitHub CLI
+        run: |
+          echo "${{ secrets.GH_PAT }}" | gh auth login --with-token
+
+      - name: Install ado2gh extension
+        run: |
+          gh extension install github/gh-ado2gh || true
+
+      - name: Generate Inventory
+        env:
+          AZURE_DEVOPS_EXT_PAT: ${{ secrets.ADO_PAT }}
+          ADO_PROJECT: ${{ inputs.ado_project }}
+        run: |
+          ARGS=(--ado-org "$ADO_ORG")
+          if [ -n "$ADO_PROJECT" ]; then
+            ARGS+=(--ado-team-project "$ADO_PROJECT")
+          fi
+          gh ado2gh inventory-report "${ARGS[@]}"
+
+      # --- 1st Artifact: Raw / Unmodified Inventory ---
+      - name: Upload Raw Inventory Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: raw-inventory-artifacts
+          path: |
+            repos.csv
+            pipelines.csv
+            orgs.csv
+            team-projects.csv
+
+      - name: Transform repos.csv
+        run: |
+          python3 -c "
+          import csv, os
+
+          gh_org = os.environ['GH_ORG']
+          visibility = os.environ['GH_REPO_VISIBILITY']
+
+          with open('repos.csv', 'r', encoding='utf-8') as f:
+              reader = csv.DictReader(f)
+              rows = list(reader)
+
+          fieldnames = ['org', 'teamproject', 'repo', 'github_org', 'github_repo', 'gh_repo_visibility']
+
+          with open('repos.csv', 'w', newline='', encoding='utf-8') as f:
+              writer = csv.DictWriter(f, fieldnames=fieldnames)
+              writer.writeheader()
+              for r in rows:
+                  writer.writerow({
+                      'org': r.get('org', ''),
+                      'teamproject': r.get('teamproject', ''),
+                      'repo': r.get('repo', ''),
+                      'github_org': gh_org,
+                      'github_repo': r.get('repo', ''),
+                      'gh_repo_visibility': visibility
+                  })
+          "
+
+      - name: Transform pipelines.csv
+        run: |
+          python3 -c "
+          import csv, os
+
+          gh_org = os.environ['GH_ORG']
+          svc = os.environ['SERVICE_CONNECTION_ID']
+
+          with open('pipelines.csv', 'r', encoding='utf-8') as f:
+              reader = csv.DictReader(f)
+              rows = list(reader)
+
+          fieldnames = ['org', 'teamproject', 'repo', 'pipeline', 'url', 'serviceConnection', 'github_org', 'github_repo']
+
+          with open('pipelines.csv', 'w', newline='', encoding='utf-8') as f:
+              writer = csv.DictWriter(f, fieldnames=fieldnames)
+              writer.writeheader()
+              for r in rows:
+                  writer.writerow({
+                      'org': r.get('org', ''),
+                      'teamproject': r.get('teamproject', ''),
+                      'repo': r.get('repo', ''),
+                      'pipeline': r.get('pipeline', ''),
+                      'url': r.get('url', ''),
+                      'serviceConnection': svc,
+                      'github_org': gh_org,
+                      'github_repo': r.get('repo', '')
+                  })
+          "
+
+      # --- 2nd Artifact: Transformed Inventory ---
+      - name: Upload Transformed Inventory Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: transformed-inventory-artifacts
+          path: |
+            repos.csv
+            pipelines.csv
+            orgs.csv
+            team-projects.csv

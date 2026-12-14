@@ -1,0 +1,300 @@
+trigger: none # Prevent automatic runs on code commits
+
+parameters:
+  - name: useSelfHostedAgent
+    displayName: 'Use Self-Hosted Agent'
+    type: boolean
+    default: false
+
+  - name: selfHostedAgentPool
+    displayName: 'Self Hosted Agent Pool Name'
+    type: string
+    default: 'Default'
+
+variables:
+  - group: core-entauto-github-migration-secrets
+
+stages:
+  # ==========================================================
+  # STAGE 0: PREREQUISITE VALIDATION
+  # ==========================================================
+  - stage: PrerequisiteValidation
+    displayName: 'Stage 0: Prerequisite Validation'
+    pool:
+      ${{ if eq(parameters.useSelfHostedAgent, true) }}:
+        name: ${{ parameters.selfHostedAgentPool }}
+      ${{ else }}:
+        vmImage: 'ubuntu-latest'
+    jobs:
+      - job: ValidateInputs
+        displayName: 'Validate CSV and Variables'
+        steps:
+          - checkout: self
+
+          - bash: |
+              echo "=== Checking Required Secret Variables from Group ==="
+              if [ -z "$GH_TOKEN" ]; then
+                echo "##[error]Missing secret variable: GH_TOKEN is not set in the variable group!"
+                exit 1
+              fi
+              if [ -z "$(ADO_PAT)" ]; then
+                echo "##[error]Missing secret variable: ADO_PAT is not set in the variable group!"
+                exit 1
+              fi
+              echo "✅ Variable group secrets verified successfully."
+            displayName: 'Validate Environment Tokens'
+            env:
+              GH_TOKEN: $(GH_PAT)
+              ADO_PAT: $(ADO_PAT)
+
+          - bash: |
+              echo "=== Checking bash/pipelines.csv ==="
+              if [ ! -f "bash/pipelines.csv" ]; then
+                echo "##[error]The required file 'pipelines.csv' was not found inside the 'bash/' folder!"
+                exit 1
+              fi
+              
+              LINE_COUNT=$(wc -l < bash/pipelines.csv)
+              echo "Found bash/pipelines.csv with $LINE_COUNT lines."
+              
+              if [ "$LINE_COUNT" -le 1 ]; then
+                echo "##[error]bash/pipelines.csv is empty or only contains a header row!"
+                exit 1
+              fi
+              
+              echo "✅ bash/pipelines.csv structure validated successfully."
+            displayName: 'Validate Input CSV File'
+
+          - bash: |
+              echo "=== Checking bash/repos_with_status.csv ==="
+              STATUS_FILE="$(System.DefaultWorkingDirectory)/bash/repos_with_status.csv"
+              
+              if [ ! -f "$STATUS_FILE" ]; then
+                echo "##[warning] 'repos_with_status.csv' is missing from the 'bash/' directory."
+                echo "##[warning] Fallback activated: Pipeline will dynamically assume 'Success' for all items inside pipelines.csv."
+              else
+                LINE_COUNT=$(wc -l < "$STATUS_FILE")
+                echo "Found bash/repos_with_status.csv with $LINE_COUNT lines."
+                
+                if [ "$LINE_COUNT" -le 1 ]; then
+                  echo "##[warning]repos_with_status.csv is empty or only contains a header row!"
+                  echo "##[warning]Fallback activated: Pipeline will dynamically assume 'Success' for all items inside pipelines.csv."
+                fi
+              fi
+              echo "✅ Migration tracking validation pre-check complete."
+            displayName: 'Validate Migration Status Tracking File'
+
+  # ==========================================================
+  # STAGE 1: PIPELINE REWIRING
+  # ==========================================================
+  - stage: PipelineRewiring
+    displayName: 'Pipeline Rewiring Standalone'
+    dependsOn: PrerequisiteValidation
+    condition: succeeded()
+    pool:
+      ${{ if eq(parameters.useSelfHostedAgent, true) }}:
+        name: ${{ parameters.selfHostedAgentPool }}
+      ${{ else }}:
+        vmImage: 'ubuntu-latest'
+    jobs:
+      - job: RewirePipelines
+        displayName: 'Run Pipeline Rewiring'
+        steps:
+          - checkout: self
+
+          - task: Bash@3
+            displayName: 'Merge CSV Inputs for Script'
+            inputs:
+              targetType: 'inline'
+              script: |
+                # Source operational paths
+                PIPELINES_SRC="$(System.DefaultWorkingDirectory)/bash/pipelines.csv"
+                STATUS_SRC="$(System.DefaultWorkingDirectory)/bash/repos_with_status.csv"
+                
+                # Output paths (Exactly where your 4_rewire_pipeline.sh script targets them)
+                TARGET_PIPELINES="$(System.DefaultWorkingDirectory)/bash/pipelines.csv"
+                TARGET_STATUS="$(System.DefaultWorkingDirectory)/repos_with_status.csv"
+
+                echo "=== Normalizing and cleaning line endings ==="
+                sed -i 's/\r$//' "$PIPELINES_SRC"
+
+                # Check if repos_with_status.csv exists and has content
+                if [ -f "$STATUS_SRC" ] && [ $(wc -l < "$STATUS_SRC") -gt 1 ]; then
+                    echo "✅ Found existing repos_with_status.csv. Processing active migration filters..."
+                    sed -i 's/\r$//' "$STATUS_SRC"
+                    HAS_STATUS_FILE=true
+                else
+                    echo "⚠️ 'repos_with_status.csv' is missing or empty. Generating dynamic success matrix directly from pipelines.csv..."
+                    HAS_STATUS_FILE=false
+                fi
+
+                	
+                echo "=== Detecting Column Indices Safely ==="
+                # Parse the header row to find exact column positions
+                HEADER=$(head -n 1 "$PIPELINES_SRC" | sed 's/\r$//')
+                
+                get_col_idx() {
+                    echo "$HEADER" | awk -v col="$1" 'BEGIN{FS=","} {for(i=1;i<=NF;i++) {gsub(/^"|"$|[[:space:]]/,"",$i); if($i==col) print i}}'
+                }
+                ORG_IDX=$(get_col_idx "org")
+                PROJECT_IDX=$(get_col_idx "teamproject")
+                REPO_IDX=$(get_col_idx "repo")
+                PIPELINE_IDX=$(get_col_idx "pipeline")
+                GH_ORG_IDX=$(get_col_idx "github_org")
+                GH_REPO_IDX=$(get_col_idx "github_repo")
+                CONN_IDX=$(get_col_idx "serviceConnection")
+
+                echo "=== Generating matching pipelines.csv dynamically ==="
+                TMP_PIPELINES=$(mktemp)
+                
+                # Write the exact 7-column header row the script requires
+                echo "org,teamproject,repo,pipeline,github_org,github_repo,serviceConnection" > "$TMP_PIPELINES"
+
+                 # Read line by line using awk to ensure exact content mapping regardless of column positions
+                tail -n +2 "$PIPELINES_SRC" | while IFS= read -r line || [ -n "$line" ]; do
+                
+                    [ -z "$line" ] && continue
+
+                    # Extract target fields robustly via fields indices
+                    # Clean whitespace/quotes from the repo name
+                    org=$(echo "$line" | awk -v idx="$ORG_IDX" 'BEGIN{FS=","} {print $idx}' | sed 's/^"//;s/"$//')
+                    teamproject=$(echo "$line" | awk -v idx="$PROJECT_IDX" 'BEGIN{FS=","} {print $idx}' | sed 's/^"//;s/"$//')
+                    repo=$(echo "$line" | awk -v idx="$REPO_IDX" 'BEGIN{FS=","} {print $idx}' | sed 's/^"//;s/"$//')
+                    pipeline=$(echo "$line" | awk -v idx="$PIPELINE_IDX" 'BEGIN{FS=","} {print $idx}' | sed 's/^"//;s/"$//')
+                    github_org=$(echo "$line" | awk -v idx="$GH_ORG_IDX" 'BEGIN{FS=","} {print $idx}' | sed 's/^"//;s/"$//')
+                    github_repo=$(echo "$line" | awk -v idx="$GH_REPO_IDX" 'BEGIN{FS=","} {print $idx}' | sed 's/^"//;s/"$//')
+                    serviceConnection=$(echo "$line" | awk -v idx="$CONN_IDX" 'BEGIN{FS=","} {print $idx}' | sed 's/^"//;s/"$//')
+
+
+                    # Clean whitespace/quotes from the repo name
+                    clean_repo=$(echo "$repo" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+                    clean_gh_org=$(echo "$github_org" | sed 's/^"//;s/"$//;s/^[[:space:]]*//;s/[[:space:]]*$//')
+                    clean_gh_repo=$(echo "$github_repo" | sed 's/^"//;s/"$//;s/^[[:space:]]*//;s/[[:space:]]*$//')
+
+                    # # === CRITICAL ADDITION: LIVE GITHUB REPOSITORY CHECK ===
+                    # echo "Checking if target repository https://github.com/$clean_gh_org/$clean_gh_repo exists..."
+                    # if ! gh repo view "$clean_gh_org/$clean_gh_repo" >/dev/null 2>&1; then
+                    #   echo "❌ [ERROR] Target GitHub repository '$clean_gh_org/$clean_gh_repo' DOES NOT EXIST!"
+                    #   echo "Skipping pipeline '$pipeline' completely to prevent ghost rewiring success."
+                    #   continue
+                    # fi
+
+                    if [ "$HAS_STATUS_FILE" = true ]; then
+                        # Standard path: Validate against your actual tracking file
+                        if grep -q "$clean_repo,.*Success" "$STATUS_SRC"; then
+                            echo "Match found for: $clean_repo. Adding pipeline to queue."
+                            echo "$org,$teamproject,$repo,$pipeline,$github_org,$github_repo,$serviceConnection" >> "$TMP_PIPELINES"
+                        else
+                            echo "⚠️ Skipping pipeline '$pipeline' - repo '$clean_repo' is missing or failed migration in status tracking file."
+                        fi
+                    else
+                        # Fallback path: Assume success, append context, and enqueue automatically
+                        echo "Fallback match  for: $clean_repo. Assuming success and adding pipeline to queue."
+                        echo "$org,$teamproject,$repo,$pipeline,$github_org,$github_repo,$serviceConnection" >> "$TMP_PIPELINES"
+                    fi
+                done
+
+                # Overwrite original target configurations with our perfectly calculated files
+                mv "$TMP_PIPELINES" "$TARGET_PIPELINES"
+
+                echo "=== Setting up mock status file to pass script structural rules ==="
+                TMP_STATUS=$(mktemp)
+                echo "org,teamproject,repo,github_org,github_repo,visibility,status" > "$TMP_STATUS"
+                
+                tail -n +2 "$TARGET_PIPELINES" | while IFS=',' read -r org teamproject repo pipeline github_org github_repo serviceConnection; do
+                    echo "$org,$teamproject,$repo,$github_org,$github_repo,private,Success" >> "$TMP_STATUS"
+                done
+                mv "$TMP_STATUS" "$TARGET_STATUS"
+
+                echo "✅ Input alignment complete. Files are formatted cleanly."
+                echo "----------------------------------------"
+                echo "Generated pipelines.csv Top Header: $(head -n 1 $TARGET_PIPELINES)"
+                echo "Generated repos_with_status.csv Top Header: $(head -n 1 $TARGET_STATUS)"
+                echo "Total lines queued for rewiring: $(cat $TARGET_PIPELINES | wc -l)"
+                echo "----------------------------------------"
+
+          - task: Bash@3
+            displayName: 'Install GitHub CLI'
+            inputs:
+              targetType: 'inline'
+              script: |
+                set -e
+                echo "Installing GitHub CLI..."
+                type -p curl >/dev/null || (sudo apt update && sudo apt install curl -y)
+                curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg
+                sudo chmod go+r /usr/share/keyrings/githubcli-archive-keyring.gpg
+                echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
+                sudo apt update
+                sudo apt install gh -y
+                gh --version
+
+          - task: Bash@3
+            displayName: 'Install gh-ado2gh Extension'
+            inputs:
+              targetType: 'inline'
+              script: |
+                set -e
+                set -euo pipefail
+                gh extension install github/gh-ado2gh >/dev/null 2>&1 || true
+
+                if gh extension list | grep -qi "gh-ado2gh"; then
+                    echo "✅ Extension is installed"
+                    exit 0
+                fi
+                exit 1
+            env:
+              GH_TOKEN: $(GH_PAT)
+
+          - task: Bash@3
+            displayName: 'Fix line endings'
+            inputs:
+              targetType: 'inline'
+              script: |
+                sed -i 's/\r$//' bash/4_rewire_pipeline.sh
+
+          - task: Bash@3
+            displayName: 'Execute Pipeline Rewiring'
+            name: RewiringTask
+            inputs:
+              targetType: 'filePath'
+              filePath: 'bash/4_rewire_pipeline.sh'
+              workingDirectory: '$(System.DefaultWorkingDirectory)'
+            env:
+              GH_TOKEN: $(GH_PAT)
+              GH_PAT: $(GH_PAT)
+              ADO_PAT: $(ADO_PAT)
+            timeoutInMinutes: 60
+
+          - task: Bash@3
+            displayName: 'Exclude Status CSV From Artifacts'
+            condition: always()
+            inputs:
+              targetType: 'inline'
+              script: |
+                echo "=== Removing only repos_with_status.csv ==="
+                # Target the exact generated file at the root of the workspace
+                rm -f "$(System.DefaultWorkingDirectory)/repos_with_status.csv"
+                
+                # If it's also sitting inside the bash/ folder, clean it there too:
+                rm -f "$(System.DefaultWorkingDirectory)/bash/repos_with_status.csv"
+            continueOnError: true
+
+          - task: PublishBuildArtifacts@1
+            displayName: 'Publish Rewiring Logs'
+            condition: always()
+            inputs:
+              PathtoPublish: '$(System.DefaultWorkingDirectory)'
+              ArtifactName: 'rewiring-logs'
+              publishLocation: 'Container'
+            continueOnError: true
+
+          - task: Bash@3
+            displayName: 'Rewiring Summary'
+            condition: always()
+            inputs:
+              targetType: 'inline'
+              script: |
+                echo "=========================================="
+                echo "PIPELINE REWIRING SUMMARY"
+                echo "=========================================="
+                echo "Check the rewiring-logs artifact for detailed results"
