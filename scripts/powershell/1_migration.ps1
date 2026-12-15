@@ -48,6 +48,15 @@ if ($MAX_CONCURRENT -lt 1) {
   exit 1
 }
 
+$EXPORT_RETRY_MAX = if ($env:BBS_EXPORT_RETRY_MAX) { $env:BBS_EXPORT_RETRY_MAX } else { '30' }
+$EXPORT_RETRY_WAIT = if ($env:BBS_EXPORT_RETRY_WAIT) { $env:BBS_EXPORT_RETRY_WAIT } else { '60' }
+if ($EXPORT_RETRY_MAX -notmatch '^\d+$' -or $EXPORT_RETRY_WAIT -notmatch '^\d+$') {
+  Write-Host "`e[31m[ERROR] BBS_EXPORT_RETRY_MAX and BBS_EXPORT_RETRY_WAIT must be non-negative integers.`e[0m"
+  exit 1
+}
+$EXPORT_RETRY_MAX = [int]$EXPORT_RETRY_MAX
+$EXPORT_RETRY_WAIT = [int]$EXPORT_RETRY_WAIT
+
 # Normalize CRLF if present (Windows-generated CSV)
 try {
   if (Test-Path -LiteralPath $CSV_PATH) {
@@ -167,22 +176,6 @@ if ([string]::IsNullOrEmpty($env:SSH_USER)) {
 if ([string]::IsNullOrEmpty($env:SSH_PRIVATE_KEY_PATH) -and [string]::IsNullOrEmpty($env:SSH_PRIVATE_KEY)) {
   Write-Host "`e[31m[ERROR] Provide SSH_PRIVATE_KEY_PATH or SSH_PRIVATE_KEY.`e[0m"
   exit 1
-}
-
-# Export archive cleanup: after a repo migrates successfully, its Bitbucket_export_<id>.tar is
-# deleted from <shared home>/data/migration/export on the Bitbucket host over SSH (same user,
-# key, port and host gh bbs2gh downloads it with). Failed and in-progress migrations are never
-# touched. BBS_CLEANUP_ARCHIVE=false keeps every archive.
-$CLEANUP_ARCHIVE = -not ($env:BBS_CLEANUP_ARCHIVE -match '^(?i:n|no|0|false)$')
-$ARCHIVE_SSH_HOST = if (-not [string]::IsNullOrEmpty($env:BBS_ARCHIVE_DOWNLOAD_HOST)) { $env:BBS_ARCHIVE_DOWNLOAD_HOST } else { ([Uri]$BBS_BASE_URL).Host }
-$ARCHIVE_SHARED_HOME = if ([string]::IsNullOrEmpty($BBS_SHARED_HOME)) { '/var/atlassian/application-data/bitbucket/shared' } else { $BBS_SHARED_HOME.Replace('\', '/').TrimEnd('/') }
-if ($CLEANUP_ARCHIVE) {
-  if (-not (Get-Command ssh -ErrorAction SilentlyContinue)) {
-    Write-Host "`e[33m[WARNING] ssh client not found - export archives will NOT be deleted from the Bitbucket host after migration.`e[0m"
-    $CLEANUP_ARCHIVE = $false
-  } else {
-    Write-Host "`e[32m[OK] Export archives of successfully migrated repos will be deleted from $($env:SSH_USER)@${ARCHIVE_SSH_HOST}:<shared home>/data/migration/export (BBS_CLEANUP_ARCHIVE=false to keep them).`e[0m"
-  }
 }
 
 LogV "Using TARGET_API_URL=$TARGET_API_URL"
@@ -581,40 +574,7 @@ while (($QUEUE.Count -gt 0) -or ($JOB_JOBS.Keys.Count -gt 0)) {
 
     # Start background job (writes ONLY to log file and .result)
     $job = Start-Job -ScriptBlock {
-      param($projectKey,$projectName,$repoSlug,$github_org,$github_repo,$gh_repo_visibility,$log_file,$BBS_BASE_URL,$SSH_USER,$SSH_PRIVATE_KEY_PATH,$SSH_PRIVATE_KEY,$TARGET_API_URL,$STORAGE_ARGS,$SharedHome,$CleanupArchive,$ArchiveSshHost,$ArchiveSharedHome)
-
-      # Delete the export archive of THIS (successfully migrated) repo from the Bitbucket host.
-      # Never fails the migration: problems are logged as warnings.
-      function Remove-ExportArchive([string]$keyPath) {
-        if (-not $CleanupArchive) { return }
-        $text = Get-Content -LiteralPath $log_file -Raw -ErrorAction SilentlyContinue
-        $exportId = $null
-        $m = [regex]::Matches("$text", 'Bitbucket_export_(\d+)\.tar')
-        if ($m.Count -gt 0) { $exportId = $m[$m.Count - 1].Groups[1].Value }
-        if (-not $exportId) {
-          $m = [regex]::Matches("$text", 'Export ID: *(\d+)')
-          if ($m.Count -gt 0) { $exportId = $m[$m.Count - 1].Groups[1].Value }
-        }
-        if (-not $exportId) {
-          Append-Log ("[{0}] [WARNING] Archive cleanup skipped: export ID not found in the gh bbs2gh output." -f (Get-Date))
-          return
-        }
-        $archive = "$ArchiveSharedHome/data/migration/export/Bitbucket_export_$exportId.tar"
-        $q = "'" + $archive.Replace("'", "'\''") + "'"
-        $remote = "if [ -f $q ]; then rm -f -- $q && echo DELETED; else echo NOT_FOUND; fi"
-        $port = if ($env:BBS_SSH_PORT) { $env:BBS_SSH_PORT } else { '22' }
-        $out = (& ssh -i $keyPath -p $port -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=30 "$SSH_USER@$ArchiveSshHost" $remote 2>&1 | Out-String).Trim()
-        $rc = $LASTEXITCODE
-        if ($rc -eq 0 -and $out -match 'DELETED') {
-          Append-Log ("[{0}] [CLEANUP] Deleted export archive {1}:{2}" -f (Get-Date), $ArchiveSshHost, $archive)
-        } elseif ($rc -eq 0 -and $out -match 'NOT_FOUND') {
-          Append-Log ("[{0}] [WARNING] Archive cleanup: {1} not found on {2} (already removed, or BBS_SHARED_HOME differs)." -f (Get-Date), $archive, $ArchiveSshHost)
-        } else {
-          $flat = $out -replace '\s+', ' '
-          Append-Log ("[{0}] [WARNING] Archive cleanup failed for {1} on {2} (ssh exit {3}): {4}" -f (Get-Date), $archive, $ArchiveSshHost, $rc, $flat)
-          Append-Log ("::warning title=Export archive not deleted::{0} on {1} could not be deleted ({2}). The migration itself succeeded; delete the file manually." -f $archive, $ArchiveSshHost, $flat)
-        }
-      }
+      param($projectKey,$projectName,$repoSlug,$github_org,$github_repo,$gh_repo_visibility,$log_file,$BBS_BASE_URL,$SSH_USER,$SSH_PRIVATE_KEY_PATH,$SSH_PRIVATE_KEY,$TARGET_API_URL,$STORAGE_ARGS,$SharedHome,$RetryMax,$RetryWait)
 
       function Test-KeyContent([string]$keyValue) {
         return (-not [string]::IsNullOrEmpty($keyValue)) -and $keyValue.Contains('BEGIN') -and $keyValue.Contains('PRIVATE KEY')
@@ -623,7 +583,6 @@ while (($QUEUE.Count -gt 0) -or ($JOB_JOBS.Keys.Count -gt 0)) {
       function Resolve-KeyPath([string]$keyValue, [string]$fallbackPath) {
         if (Test-KeyContent $keyValue) {
           $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("bbs2gh_sshkey_{0}.pem" -f [guid]::NewGuid().ToString('N'))
-          # Trailing newline: OpenSSH (archive cleanup) rejects keys without one
           Set-Content -LiteralPath $tmp -Value ($keyValue.TrimEnd("`r", "`n") + "`n") -NoNewline
           try { & chmod 600 $tmp *> $null } catch { }
           return $tmp
@@ -692,7 +651,23 @@ while (($QUEUE.Count -gt 0) -or ($JOB_JOBS.Keys.Count -gt 0)) {
           '--target-repo-visibility', $gh_repo_visibility
         )
 
-        & gh @cmdArgs 2>&1 | Out-File -FilePath $log_file -Append -Encoding utf8
+        # Bitbucket refuses to start an export while its concurrent migration job limit is reached
+        # (jobs from other runs or other users count too). That refusal happens before anything is
+        # exported or created on GitHub, so the repo waits and tries again.
+        $attempt = 0
+        while ($true) {
+          # Stream to the log as before; keep this attempt's output to decide on a retry.
+          & gh @cmdArgs 2>&1 | Tee-Object -Variable attemptLines | Out-File -FilePath $log_file -Append -Encoding utf8
+          $attemptOut = $attemptLines | Out-String
+          if ($attemptOut -notmatch 'MaxConcurrentMigrationJobsException|limit of concurrent jobs has been reached') { break }
+          if ($attempt -ge $RetryMax) {
+            Append-Log ("[{0}] [ERROR] Bitbucket concurrent migration job limit still reached after {1} retries. Lower max_concurrent or wait for running Bitbucket exports/imports to finish." -f (Get-Date), $RetryMax)
+            break
+          }
+          $attempt++
+          Append-Log ("[{0}] [WAIT] Bitbucket concurrent migration job limit reached; retry {1}/{2} in {3}s" -f (Get-Date), $attempt, $RetryMax, $RetryWait)
+          Start-Sleep -Seconds $RetryWait
+        }
 
         $logText = Get-Content -LiteralPath $log_file -Raw -ErrorAction SilentlyContinue
         if ($logText -match 'No operation will be performed') {
@@ -708,8 +683,6 @@ while (($QUEUE.Count -gt 0) -or ($JOB_JOBS.Keys.Count -gt 0)) {
         }
 
         Append-Log ("[{0}] [SUCCESS] Migration: {1}/{2} -> {3}/{4}" -f (Get-Date), $projectKey, $repoSlug, $github_org, $github_repo)
-        # Only reached after State: SUCCEEDED, so failed migrations keep their archive.
-        try { Remove-ExportArchive $resolvedKey } catch { Append-Log ("[{0}] [WARNING] Archive cleanup failed: {1}" -f (Get-Date), $_.Exception.Message) }
         "SUCCESS" | Set-Content -LiteralPath "$log_file.result"
       } catch {
         Add-Content -LiteralPath $log_file -Value $_.Exception.Message
@@ -719,7 +692,7 @@ while (($QUEUE.Count -gt 0) -or ($JOB_JOBS.Keys.Count -gt 0)) {
           Remove-Item -LiteralPath $resolvedKey -Force -ErrorAction SilentlyContinue
         }
       }
-    } -ArgumentList $projectKey,$projectName,$repoSlug,$github_org,$github_repo,$gh_repo_visibility,$log_file,$BBS_BASE_URL,$env:SSH_USER,$env:SSH_PRIVATE_KEY_PATH,$env:SSH_PRIVATE_KEY,$TARGET_API_URL,$STORAGE_ARGS,$BBS_SHARED_HOME,$CLEANUP_ARCHIVE,$ARCHIVE_SSH_HOST,$ARCHIVE_SHARED_HOME
+    } -ArgumentList $projectKey,$projectName,$repoSlug,$github_org,$github_repo,$gh_repo_visibility,$log_file,$BBS_BASE_URL,$env:SSH_USER,$env:SSH_PRIVATE_KEY_PATH,$env:SSH_PRIVATE_KEY,$TARGET_API_URL,$STORAGE_ARGS,$BBS_SHARED_HOME,$EXPORT_RETRY_MAX,$EXPORT_RETRY_WAIT
 
     $JOB_JOBS[$job.Id] = $repo_info
     $JOB_LOGS[$job.Id] = $log_file

@@ -14,9 +14,9 @@ on:
         default: 'bbs-migration-approval'
         type: string
       max_concurrent:
-        description: "Maximum concurrent migrations (1-10; the tool supports up to 10)"
+        description: "Maximum concurrent migrations (1-10). Keep at or below the Bitbucket server's concurrent migration job limit; repos over the limit wait and retry."
         required: false
-        default: '10'
+        default: '3'
         type: choice
         options: ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10']
       verbose:
@@ -488,7 +488,8 @@ jobs:
           BBS_SHARED_HOME: ${{ vars.BBS_SHARED_HOME }}
           BBS_SSH_PORT: ${{ vars.BBS_SSH_PORT }}
           BBS_ARCHIVE_DOWNLOAD_HOST: ${{ vars.BBS_ARCHIVE_DOWNLOAD_HOST }}
-          BBS_CLEANUP_ARCHIVE: ${{ vars.BBS_CLEANUP_ARCHIVE }}
+          BBS_EXPORT_RETRY_MAX: ${{ vars.BBS_EXPORT_RETRY_MAX }}
+          BBS_EXPORT_RETRY_WAIT: ${{ vars.BBS_EXPORT_RETRY_WAIT }}
           SSH_USER: ${{ vars.SSH_USER }}
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
           SSH_PRIVATE_KEY_PATH: ${{ vars.SSH_PRIVATE_KEY_PATH }}
@@ -539,8 +540,7 @@ jobs:
         run: |
           set -euo pipefail
           out_csv=$(ls -1t "$RUN_DIR"/repo_migration_output-*.csv 2>/dev/null | head -n 1 || true)
-          cleaned=$(cat "$RUN_DIR"/migration-*.txt 2>/dev/null | grep -c '\[CLEANUP\] Deleted export archive' || true)
-          not_cleaned=$(cat "$RUN_DIR"/migration-*.txt 2>/dev/null | grep -c '\[WARNING\] Archive cleanup' || true)
+          waited=$(cat "$RUN_DIR"/migration-*.txt 2>/dev/null | grep -c '\[WAIT\] Bitbucket concurrent migration job limit' || true)
 
           {
             echo "**📦 Migration Summary**"
@@ -557,7 +557,9 @@ jobs:
               echo "- **Migrated**: ✅ $succeeded"
               echo "- **Failed**: $( [[ "$failed" -gt 0 ]] && echo "❌ $failed" || echo "0" )"
               echo "- **Skipped (large files / Git LFS)**: $( [[ "$skipped" -gt 0 ]] && echo "⏭️ $skipped" || echo "0" )"
-              echo "- **Export archives deleted from Bitbucket**: $cleaned$( [[ "$not_cleaned" -gt 0 ]] && echo " (⚠️ $not_cleaned not deleted — see the warnings and migration logs)" )"
+              if [[ "$waited" -gt 0 ]]; then
+                echo "- **Retries for Bitbucket's concurrent migration job limit**: ⏳ $waited (consider a lower max_concurrent)"
+              fi
               echo
               echo "**Repo-wise Results**"
               echo
@@ -710,7 +712,7 @@ jobs:
             ${{ env.VALIDATE_DIR }}/validation-summary-*.md
           retention-days: 30
           if-no-files-found: warn
-
+          
   # gitlfs:
   #   name: Git LFS / large files
   #   permissions:
@@ -728,9 +730,8 @@ jobs:
   #     approval_environment: ${{ inputs.approval_environment }}
   #     runner_label: ${{ inputs.runner_label }}
   #     lfs_max_concurrent: ${{ inputs.lfs_max_concurrent }}
-  
-    #   migrate_lfs_objects: ${{ inputs.migrate_lfs_repos == 'true' && needs.scan.outputs.lfs_repos != '0' }}
-    #   migrate_large_files: ${{ inputs.migrate_large_file_repos == 'true' && needs.scan.outputs.large_file_repos != '0' }}
-    #   large_file_threshold_mb: ${{ inputs.large_file_threshold_mb }}
-    #   large_file_convert_above_mb: ${{ inputs.large_file_convert_above_mb }}
-    # secrets: inherit
+  #     migrate_lfs_objects: ${{ inputs.migrate_lfs_repos == 'true' && needs.scan.outputs.lfs_repos != '0' }}
+  #     migrate_large_files: ${{ inputs.migrate_large_file_repos == 'true' && needs.scan.outputs.large_file_repos != '0' }}
+  #     large_file_threshold_mb: ${{ inputs.large_file_threshold_mb }}
+  #     large_file_convert_above_mb: ${{ inputs.large_file_convert_above_mb }}
+  #   secrets: inherit  

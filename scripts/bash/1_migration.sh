@@ -16,6 +16,11 @@
 # SSH_PRIVATE_KEY (key contents) or SSH_PRIVATE_KEY_PATH (path to a key file); not passphrase-protected
 # GH_TOKEN/GH_PAT or gh auth login
 #
+# Bitbucket concurrent export limit: when Bitbucket answers "limit of concurrent jobs has been
+# reached" (MaxConcurrentMigrationJobsException), the repo waits and retries instead of failing.
+#   BBS_EXPORT_RETRY_MAX  (default 30)  retries per repo
+#   BBS_EXPORT_RETRY_WAIT (default 60)  seconds between retries
+#
 # Optional for Data Residency:
 #   --target-api-url https://api.github.com (default) or regional API endpoint
 #
@@ -75,6 +80,12 @@ if [[ "${MAX_CONCURRENT}" -gt 10 ]]; then
 fi
 if [[ "${MAX_CONCURRENT}" -lt 1 ]]; then
   echo -e "\033[31m[ERROR] --max-concurrent must be at least 1.\033[0m"; exit 1
+fi
+
+EXPORT_RETRY_MAX="${BBS_EXPORT_RETRY_MAX:-30}"
+EXPORT_RETRY_WAIT="${BBS_EXPORT_RETRY_WAIT:-60}"
+if [[ ! "${EXPORT_RETRY_MAX}" =~ ^[0-9]+$ || ! "${EXPORT_RETRY_WAIT}" =~ ^[0-9]+$ ]]; then
+  echo -e "\033[31m[ERROR] BBS_EXPORT_RETRY_MAX and BBS_EXPORT_RETRY_WAIT must be non-negative integers.\033[0m"; exit 1
 fi
 
 # Normalize CRLF if present (Windows-generated CSV) without rewriting the user's file
@@ -151,9 +162,8 @@ detect_bbs_install() {
 detect_bbs_install || true
 
 BBS_SHARED_HOME_ARGS=()
-# gh bbs2gh's default shared home on Linux; the archive cleanup below uses the same path.
+# gh bbs2gh's default shared home on Linux.
 BBS_DEFAULT_SHARED_HOME="/var/atlassian/application-data/bitbucket/shared"
-BBS_SHARED_HOME_EFFECTIVE="${BBS_DEFAULT_SHARED_HOME}"
 resolve_bbs_shared_home() {
   local shared="${BBS_SHARED_HOME:-}"
   if [[ -z "$shared" && -n "${BITBUCKET_HOME:-}" ]]; then
@@ -174,7 +184,6 @@ resolve_bbs_shared_home() {
     echo -e "\033[33m[WARNING] Neither BBS_SHARED_HOME nor BITBUCKET_HOME is set. gh bbs2gh will look for the export archive under its default shared home (${BBS_DEFAULT_SHARED_HOME}). Set BBS_SHARED_HOME to the shared home path ON THE BITBUCKET SERVER HOST if your install differs.\033[0m"
     return 0
   fi
-  BBS_SHARED_HOME_EFFECTIVE="${shared%/}"
   BBS_SHARED_HOME_ARGS=(--bbs-shared-home "$shared")
   echo -e "\033[32m[OK] Bitbucket shared home passed to gh bbs2gh: ${shared}\033[0m"
   return 0
@@ -207,33 +216,6 @@ fi
 if [[ -z "${SSH_PRIVATE_KEY_PATH:-}" && -z "${SSH_PRIVATE_KEY:-}" ]]; then
   echo -e "\033[31m[ERROR] Provide SSH_PRIVATE_KEY_PATH or SSH_PRIVATE_KEY.\033[0m"
   exit 1
-fi
-
-############################################
-# Export archive cleanup (Bitbucket shared home)
-############################################
-# gh bbs2gh leaves Bitbucket_export_<id>.tar in <shared home>/data/migration/export on the
-# Bitbucket host. After a repo migrates successfully, its archive is deleted over SSH with
-# the same user/key/port/host gh bbs2gh downloads it with. Failed and in-progress migrations
-# are never touched. BBS_CLEANUP_ARCHIVE=false keeps every archive.
-CLEANUP_ARCHIVE=true
-case "${BBS_CLEANUP_ARCHIVE:-true}" in
-  [Nn]|[Nn][Oo]|0|[Ff][Aa][Ll][Ss][Ee]) CLEANUP_ARCHIVE=false ;;
-esac
-ARCHIVE_SSH_HOST="${BBS_ARCHIVE_DOWNLOAD_HOST:-}"
-if [[ -z "$ARCHIVE_SSH_HOST" ]]; then
-  ARCHIVE_SSH_HOST="${BBS_BASE_URL#*://}"   # strip scheme
-  ARCHIVE_SSH_HOST="${ARCHIVE_SSH_HOST%%/*}" # strip path
-  ARCHIVE_SSH_HOST="${ARCHIVE_SSH_HOST##*@}" # strip user info
-  ARCHIVE_SSH_HOST="${ARCHIVE_SSH_HOST%:*}"  # strip port
-fi
-if [[ "$CLEANUP_ARCHIVE" == true ]]; then
-  if ! command -v ssh >/dev/null 2>&1; then
-    echo -e "\033[33m[WARNING] ssh client not found - export archives will NOT be deleted from the Bitbucket host after migration.\033[0m"
-    CLEANUP_ARCHIVE=false
-  else
-    echo -e "\033[32m[OK] Export archives of successfully migrated repos will be deleted from ${SSH_USER}@${ARCHIVE_SSH_HOST}:<shared home>/data/migration/export (BBS_CLEANUP_ARCHIVE=false to keep them).\033[0m"
-  fi
 fi
 
 # Target API URL banner
@@ -413,7 +395,7 @@ resolve_key_path() {
   if [[ -n "$input" && "$input" == *"BEGIN"* && "$input" == *"PRIVATE KEY"* ]]; then
     local tmp; tmp="$(mktemp "${TMPDIR:-/tmp}/bbs2gh_sshkey.XXXXXX")"
     chmod 600 "$tmp"
-    printf "%s\n" "${input%$'\n'}" > "$tmp"  # OpenSSH (archive cleanup) rejects keys without a final newline
+    printf "%s\n" "${input%$'\n'}" > "$tmp"
     echo "$tmp"
   elif [[ -z "$input" && -n "${SSH_PRIVATE_KEY_PATH:-}" ]]; then
     echo "$SSH_PRIVATE_KEY_PATH"
@@ -429,37 +411,6 @@ is_key_encrypted() {
     if grep -qs 'BEGIN OPENSSH PRIVATE KEY' "$key" && grep -qs 'bcrypt' "$key"; then return 0; fi
   fi
   return 1
-}
-
-# Delete the export archive of ONE successfully migrated repo from the Bitbucket host.
-# args: log_file key_path. Never fails the migration: problems are logged as warnings.
-cleanup_export_archive() {
-  local log_file="$1" key="$2" export_id archive remote_cmd out rc
-  [[ "$CLEANUP_ARCHIVE" == true ]] || return 0
-
-  # gh bbs2gh logs "Export started. Export ID: <id>" and ".../Bitbucket_export_<id>.tar".
-  # Only digits are accepted, so the path below can only ever name this repo's archive.
-  export_id="$(grep -oE 'Bitbucket_export_[0-9]+\.tar' "$log_file" | tail -n 1 | grep -oE '[0-9]+' || true)"
-  [[ -n "$export_id" ]] || export_id="$(grep -oE 'Export ID: *[0-9]+' "$log_file" | tail -n 1 | grep -oE '[0-9]+' || true)"
-  if [[ ! "$export_id" =~ ^[0-9]+$ ]]; then
-    printf '[%s] [WARNING] Archive cleanup skipped: export ID not found in the gh bbs2gh output.\n' "$(date)"
-    return 0
-  fi
-  archive="${BBS_SHARED_HOME_EFFECTIVE}/data/migration/export/Bitbucket_export_${export_id}.tar"
-
-  printf -v remote_cmd 'if [ -f %q ]; then rm -f -- %q && echo DELETED; else echo NOT_FOUND; fi' "$archive" "$archive"
-  out="$(ssh -i "$key" -p "${BBS_SSH_PORT:-22}" \
-           -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=30 \
-           "${SSH_USER}@${ARCHIVE_SSH_HOST}" "$remote_cmd" 2>&1)" && rc=0 || rc=$?
-  if [[ $rc -eq 0 && "$out" == *DELETED* ]]; then
-    printf '[%s] [CLEANUP] Deleted export archive %s:%s\n' "$(date)" "${ARCHIVE_SSH_HOST}" "$archive"
-  elif [[ $rc -eq 0 && "$out" == *NOT_FOUND* ]]; then
-    printf '[%s] [WARNING] Archive cleanup: %s not found on %s (already removed, or BBS_SHARED_HOME differs).\n' "$(date)" "$archive" "${ARCHIVE_SSH_HOST}"
-  else
-    printf '[%s] [WARNING] Archive cleanup failed for %s on %s (ssh exit %s): %s\n' "$(date)" "$archive" "${ARCHIVE_SSH_HOST}" "$rc" "${out//$'\n'/ }"
-    printf '::warning title=Export archive not deleted::%s on %s could not be deleted (%s). The migration itself succeeded; delete the file manually.\n' "$archive" "${ARCHIVE_SSH_HOST}" "${out//$'\n'/ }"
-  fi
-  return 0
 }
 
 ############################################
@@ -493,21 +444,43 @@ migrate_repository() {
       "$(printf "%q " "${STORAGE_ARGS[@]}")" \
       "${SSH_USER}" "${resolvedKey}" "${TARGET_API_URL}" "${gh_repo_visibility}"
 
-    # Run migration: append output ONLY to log file (no tee to stdout)
-    gh bbs2gh migrate-repo \
-      --bbs-server-url "${BBS_BASE_URL}" \
-      --bbs-project "${projectKey}" \
-      --bbs-repo "${bbsRepoSlug}" \
-      --github-org "${github_org}" \
-      --github-repo "${github_repo}" \
-      "${STORAGE_ARGS[@]}" \
-      ${BBS_TLS_ARGS[@]+"${BBS_TLS_ARGS[@]}"} \
-      ${BBS_SHARED_HOME_ARGS[@]+"${BBS_SHARED_HOME_ARGS[@]}"} \
-      ${BBS_SSH_EXTRA_ARGS[@]+"${BBS_SSH_EXTRA_ARGS[@]}"} \
-      --ssh-user "${SSH_USER}" \
-      --ssh-private-key "${resolvedKey}" \
-      --target-api-url "${TARGET_API_URL}" \
-      --target-repo-visibility "${gh_repo_visibility}"
+    # Run migration: append output ONLY to log file (no tee to stdout).
+    # Bitbucket refuses to start an export while its concurrent migration job limit is reached
+    # (jobs from other runs or other users count too). That refusal happens before anything is
+    # exported or created on GitHub, so the repo waits and tries again.
+    local attempt=0 log_lines
+    while :; do
+      log_lines=$(wc -l < "${log_file}")
+      gh bbs2gh migrate-repo \
+        --bbs-server-url "${BBS_BASE_URL}" \
+        --bbs-project "${projectKey}" \
+        --bbs-repo "${bbsRepoSlug}" \
+        --github-org "${github_org}" \
+        --github-repo "${github_repo}" \
+        "${STORAGE_ARGS[@]}" \
+        ${BBS_TLS_ARGS[@]+"${BBS_TLS_ARGS[@]}"} \
+        ${BBS_SHARED_HOME_ARGS[@]+"${BBS_SHARED_HOME_ARGS[@]}"} \
+        ${BBS_SSH_EXTRA_ARGS[@]+"${BBS_SSH_EXTRA_ARGS[@]}"} \
+        --ssh-user "${SSH_USER}" \
+        --ssh-private-key "${resolvedKey}" \
+        --target-api-url "${TARGET_API_URL}" \
+        --target-repo-visibility "${gh_repo_visibility}"
+
+      # Only this attempt's output decides whether to retry.
+      if ! tail -n +"$((log_lines + 1))" "${log_file}" \
+          | grep -qE 'MaxConcurrentMigrationJobsException|limit of concurrent jobs has been reached'; then
+        break
+      fi
+      if (( attempt >= EXPORT_RETRY_MAX )); then
+        printf '[%s] [ERROR] Bitbucket concurrent migration job limit still reached after %d retries. Lower max_concurrent or wait for running Bitbucket exports/imports to finish.\n' \
+          "$(date)" "${EXPORT_RETRY_MAX}"
+        break
+      fi
+      attempt=$((attempt + 1))
+      printf '[%s] [WAIT] Bitbucket concurrent migration job limit reached; retry %d/%d in %ss\n' \
+        "$(date)" "${attempt}" "${EXPORT_RETRY_MAX}" "${EXPORT_RETRY_WAIT}"
+      sleep "${EXPORT_RETRY_WAIT}"
+    done
 
     # Assess log content
     if grep -q "No operation will be performed" "${log_file}"; then
@@ -522,8 +495,6 @@ migrate_repository() {
     printf '[%s] [SUCCESS] Migration: %s/%s -> %s/%s\n' \
       "$(date)" "${projectKey}" "${bbsRepoSlug}" "${github_org}" "${github_repo}"
 
-    # Only reached after State: SUCCEEDED, so failed migrations keep their archive.
-    cleanup_export_archive "${log_file}" "${resolvedKey}"
     return 0
   } >> "${log_file}" 2>&1
 }
