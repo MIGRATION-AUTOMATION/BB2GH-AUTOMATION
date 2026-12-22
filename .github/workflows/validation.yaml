@@ -1,5 +1,5 @@
 
-name: GitHub Repository Migration Validation
+name: Migration Validation
 
 on:
   workflow_dispatch:
