@@ -1,25 +1,370 @@
-GitHub Authentication
-Authenticated User: VenkataUppala2026
-Organization: BB2GH-MIGRATION
 
-CSV File Validation
-CSV file found.
+name: GitHub Repository Migration Validation
 
-GitHub Repository Migration Validation
+on:
+  workflow_dispatch:
 
-Checking repository: BB2GH-MIGRATION/calotracker_bbs-16e
-Status: REPOSITORY_VALIDATED
+permissions:
+  contents: read
 
-Checking repository: BB2GH-MIGRATION/solid-api_bbs-16f
-Status: REPOSITORY_VALIDATED
+jobs:
+  validate-repositories:
+    name: Validate GitHub Repositories
+    runs-on: ubuntu-latest
 
-Checking repository: BB2GH-MIGRATION/test-repo-large16g
-Status: REPOSITORY_VALIDATED
+    environment: bbs-migration
 
-======================================
-MIGRATION VALIDATION SUMMARY
-======================================
-Total repositories : 3
-Validated          : 3
-Needs investigation: 0
-======================================
+    steps:
+
+      # Step 1: Checkout automation repository
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      # Step 2: Authenticate using environment PAT
+      - name: GitHub Authentication
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          echo "=================================="
+          echo "GitHub Authentication"
+          echo "=================================="
+
+          gh api user --jq '"Authenticated User: " + .login'
+
+          gh api orgs/BB2GH-MIGRATION \
+            --jq '"Organization: " + .login'
+
+      # Step 3: Verify CSV input
+      - name: Verify repos.csv
+        run: |
+          echo "=================================="
+          echo "CSV File Validation"
+          echo "=================================="
+
+          echo "Working directory:"
+          pwd
+
+          if [ ! -f repos.csv ]; then
+            echo "ERROR: repos.csv not found in repository root"
+            exit 1
+          fi
+
+          echo "CSV file found."
+
+          echo "CSV headers:"
+          head -n 1 repos.csv
+
+          echo "Number of repository records:"
+          tail -n +2 repos.csv | grep -cve '^[[:space:]]*$' || true
+
+      # Step 4: Validate target GitHub repositories
+      - name: Validate GitHub Repositories
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          python3 - <<'PY'
+          import csv
+          import json
+          import subprocess
+          import urllib.parse
+          import sys
+
+          INPUT_FILE = "repos.csv"
+          OUTPUT_FILE = "migration-validation-report.csv"
+
+          results = []
+
+          def gh_api(endpoint):
+              return subprocess.run(
+                  ["gh", "api", endpoint],
+                  capture_output=True,
+                  text=True
+              )
+
+          print("\n======================================")
+          print("GitHub Repository Migration Validation")
+          print("======================================")
+
+          # Read CSV
+          try:
+              with open(
+                  INPUT_FILE,
+                  newline="",
+                  encoding="utf-8-sig"
+              ) as file:
+
+                  reader = csv.DictReader(file)
+
+                  print("CSV Columns:", reader.fieldnames)
+
+                  required_columns = [
+                      "project-name",
+                      "repo",
+                      "github_org",
+                      "github_repo",
+                      "gh_repo_visibility"
+                  ]
+
+                  if not reader.fieldnames:
+                      raise ValueError("CSV header is missing")
+
+                  missing = [
+                      col for col in required_columns
+                      if col not in reader.fieldnames
+                  ]
+
+                  if missing:
+                      raise ValueError(
+                          f"Missing CSV columns: {missing}"
+                      )
+
+                  for row in reader:
+
+                      project = (
+                          row.get("project-name") or ""
+                      ).strip()
+
+                      source_repo = (
+                          row.get("repo") or ""
+                      ).strip()
+
+                      org = (
+                          row.get("github_org") or ""
+                      ).strip()
+
+                      repo = (
+                          row.get("github_repo") or ""
+                      ).strip()
+
+                      expected_visibility = (
+                          row.get("gh_repo_visibility") or ""
+                      ).strip().lower()
+
+                      actual_visibility = ""
+                      default_branch = ""
+                      branch_count = ""
+                      status = ""
+                      details = ""
+
+                      print(
+                          f"\nChecking repository: {org}/{repo}"
+                      )
+
+                      if not org or not repo:
+
+                          status = "INVALID_INPUT"
+                          details = (
+                              "GitHub organization or repository missing"
+                          )
+
+                      elif expected_visibility not in [
+                          "private", "public", "internal"
+                      ]:
+
+                          status = "INVALID_INPUT"
+                          details = "Invalid expected visibility"
+
+                      else:
+
+                          org_encoded = urllib.parse.quote(
+                              org, safe=""
+                          )
+
+                          repo_encoded = urllib.parse.quote(
+                              repo, safe=""
+                          )
+
+                          endpoint = (
+                              f"repos/{org_encoded}/{repo_encoded}"
+                          )
+
+                          # Check repository existence
+                          response = gh_api(endpoint)
+
+                          if response.returncode != 0:
+
+                              error = response.stderr.strip()
+
+                              if "404" in error:
+
+                                  status = "NOT_FOUND_OR_NO_ACCESS"
+
+                                  details = (
+                                      "Repository not found or "
+                                      "PAT lacks repository access"
+                                  )
+
+                              elif "403" in error:
+
+                                  status = "ACCESS_DENIED"
+                                  details = error
+
+                              else:
+
+                                  status = "API_ERROR"
+                                  details = error
+
+                          else:
+
+                              data = json.loads(response.stdout)
+
+                              actual_visibility = (
+                                  "private"
+                                  if data.get("private")
+                                  else "internal"
+                                  if data.get("visibility") == "internal"
+                                  else "public"
+                              )
+
+                              default_branch = (
+                                  data.get("default_branch") or ""
+                              )
+
+                              # Check visibility
+                              if (
+                                  actual_visibility
+                                  != expected_visibility
+                              ):
+
+                                  status = "VISIBILITY_MISMATCH"
+
+                                  details = (
+                                      f"Expected: {expected_visibility}; "
+                                      f"Actual: {actual_visibility}"
+                                  )
+
+                              elif not default_branch:
+
+                                  status = "DEFAULT_BRANCH_MISSING"
+
+                                  details = (
+                                      "Repository exists but default "
+                                      "branch is not configured"
+                                  )
+
+                              else:
+
+                                  # Fetch all branches using pagination
+                                  branch_response = gh_api(
+                                      endpoint
+                                      + "/branches?per_page=100"
+                                  )
+
+                                  if branch_response.returncode != 0:
+
+                                      status = "VALIDATION_ERROR"
+                                      details = (
+                                          branch_response.stderr.strip()
+                                      )
+
+                                  else:
+
+                                      branches = json.loads(
+                                          branch_response.stdout
+                                      )
+
+                                      branch_names = [
+                                          b["name"] for b in branches
+                                      ]
+
+                                      branch_count = len(branch_names)
+
+                                      if default_branch in branch_names:
+
+                                          status = "REPOSITORY_VALIDATED"
+
+                                          details = (
+                                              "Repository exists, visibility "
+                                              "matches and default branch "
+                                              "is available"
+                                          )
+
+                                      else:
+
+                                          status = "DEFAULT_BRANCH_MISSING"
+
+                                          details = (
+                                              "Default branch not found "
+                                              "in branch list"
+                                          )
+
+                      print(f"Status: {status}")
+
+                      results.append({
+                          "project-name": project,
+                          "source_repo": source_repo,
+                          "github_org": org,
+                          "github_repo": repo,
+                          "expected_visibility": expected_visibility,
+                          "actual_visibility": actual_visibility,
+                          "default_branch": default_branch,
+                          "branch_count": branch_count,
+                          "status": status,
+                          "details": details
+                      })
+
+          except (OSError, ValueError, csv.Error) as error:
+
+              print(f"ERROR: {error}")
+              sys.exit(1)
+
+          # Generate validation report
+          fields = [
+              "project-name",
+              "source_repo",
+              "github_org",
+              "github_repo",
+              "expected_visibility",
+              "actual_visibility",
+              "default_branch",
+              "branch_count",
+              "status",
+              "details"
+          ]
+
+          with open(
+              OUTPUT_FILE,
+              "w",
+              newline="",
+              encoding="utf-8"
+          ) as file:
+
+              writer = csv.DictWriter(
+                  file,
+                  fieldnames=fields
+              )
+
+              writer.writeheader()
+              writer.writerows(results)
+
+          # Print summary
+          total = len(results)
+
+          validated = sum(
+              r["status"] == "REPOSITORY_VALIDATED"
+              for r in results
+          )
+
+          failed = total - validated
+
+          print("\n======================================")
+          print("MIGRATION VALIDATION SUMMARY")
+          print("======================================")
+          print(f"Total repositories : {total}")
+          print(f"Validated          : {validated}")
+          print(f"Needs investigation: {failed}")
+          print("======================================")
+
+          print(f"Report generated: {OUTPUT_FILE}")
+
+          PY
+
+      # Step 5: Upload validation report
+      - name: Upload Validation Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: github-migration-validation-report
+          path: migration-validation-report.csv
+          if-no-files-found: warn
+          retention-days: 30
