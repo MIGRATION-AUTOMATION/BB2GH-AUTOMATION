@@ -1,5 +1,5 @@
 
-name: GitHub Repository Migration Validation
+name: Migration Validation
 
 on:
   workflow_dispatch:
@@ -12,7 +12,6 @@ jobs:
     name: Validate GitHub Repositories
     runs-on: ubuntu-latest
 
-    # Use the existing environment containing GH_PAT
     environment: bbs-migration
 
     steps:
@@ -20,14 +19,33 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      # Step 2: Authenticate with GitHub PAT
-      - name: Authenticate with GitHub
+      # Step 2: Verify PAT authentication and organization access
+      - name: GitHub PAT Diagnostics
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}
         run: |
-          gh auth status
+          echo "======================================"
+          echo "GitHub Authentication Diagnostics"
+          echo "======================================"
 
-      # Step 3: Read repos.csv and validate repositories
+          echo ""
+          echo "Authenticated GitHub User:"
+
+          gh api user --jq '.login'
+
+          echo ""
+          echo "Checking Target Organization:"
+
+          gh api orgs/BB2GH-MIGRATION \
+            --jq '{login, id, name}'
+
+          echo ""
+          echo "Checking Target Repository:"
+
+          gh api repos/BB2GH-MIGRATION/calotracker_bbs-16e \
+            --jq '{full_name, visibility, default_branch}'
+
+      # Step 3: Validate repositories from CSV
       - name: Validate GitHub Repositories
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}
@@ -37,6 +55,8 @@ jobs:
           import json
           import subprocess
           import sys
+          import time
+          import urllib.parse
 
           INPUT_FILE = "repos.csv"
           OUTPUT_FILE = "migration-validation-report.csv"
@@ -50,9 +70,14 @@ jobs:
                   text=True
               )
 
-          # Validate input CSV
+          # Read CSV
           try:
-              with open(INPUT_FILE, newline="", encoding="utf-8-sig") as file:
+              with open(
+                  INPUT_FILE,
+                  newline="",
+                  encoding="utf-8-sig"
+              ) as file:
+
                   reader = csv.DictReader(file)
 
                   required_columns = [
@@ -75,10 +100,21 @@ jobs:
 
                   for row in reader:
 
-                      project = (row.get("project-name") or "").strip()
-                      source_repo = (row.get("repo") or "").strip()
-                      org = (row.get("github_org") or "").strip()
-                      repo = (row.get("github_repo") or "").strip()
+                      project = (
+                          row.get("project-name") or ""
+                      ).strip()
+
+                      source_repo = (
+                          row.get("repo") or ""
+                      ).strip()
+
+                      org = (
+                          row.get("github_org") or ""
+                      ).strip()
+
+                      repo = (
+                          row.get("github_repo") or ""
+                      ).strip()
 
                       expected_visibility = (
                           row.get("gh_repo_visibility") or ""
@@ -90,42 +126,69 @@ jobs:
                       status = ""
                       details = ""
 
-                      print(f"\nChecking repository: {org}/{repo}")
+                      print(
+                          f"\nChecking repository: {org}/{repo}"
+                      )
 
                       if not org or not repo:
                           status = "INVALID_INPUT"
-                          details = "GitHub organization or repository missing"
+                          details = (
+                              "GitHub organization or repository missing"
+                          )
 
                       elif expected_visibility not in [
                           "private", "public", "internal"
                       ]:
                           status = "INVALID_INPUT"
-                          details = "Invalid or missing expected visibility"
+                          details = "Invalid expected visibility"
 
                       else:
-                          # Check repository existence
-                          response = gh_api(
-                              f"repos/{org}/{repo}"
+
+                          org_encoded = urllib.parse.quote(
+                              org, safe=""
                           )
+
+                          repo_encoded = urllib.parse.quote(
+                              repo, safe=""
+                          )
+
+                          endpoint = (
+                              f"repos/{org_encoded}/{repo_encoded}"
+                          )
+
+                          response = gh_api(endpoint)
 
                           if response.returncode != 0:
 
-                              if "404" in response.stderr:
+                              error = response.stderr.strip()
+
+                              if "404" in error:
                                   status = "NOT_FOUND_OR_NO_ACCESS"
                                   details = (
                                       "Repository not found or PAT "
-                                      "does not have access"
+                                      "does not have repository access"
                                   )
+
+                              elif "403" in error:
+                                  status = "ACCESS_DENIED"
+                                  details = (
+                                      "GitHub API permission or "
+                                      "rate-limit restriction: " + error
+                                  )
+
                               else:
                                   status = "API_ERROR"
-                                  details = response.stderr.strip()
+                                  details = error
 
                           else:
+
                               data = json.loads(response.stdout)
 
                               actual_visibility = (
-                                  "private" if data.get("private")
-                                  else "internal" if data.get("visibility") == "internal"
+                                  "private"
+                                  if data.get("private")
+                                  else "internal"
+                                  if data.get("visibility") == "internal"
                                   else "public"
                               )
 
@@ -134,31 +197,43 @@ jobs:
                               )
 
                               # Check visibility
-                              if actual_visibility != expected_visibility:
+                              if (
+                                  actual_visibility
+                                  != expected_visibility
+                              ):
+
                                   status = "VISIBILITY_MISMATCH"
+
                                   details = (
                                       f"Expected: {expected_visibility}; "
                                       f"Actual: {actual_visibility}"
                                   )
 
                               elif not default_branch:
+
                                   status = "DEFAULT_BRANCH_MISSING"
+
                                   details = (
-                                      "Repository exists but has no default branch"
+                                      "Repository exists but has "
+                                      "no default branch"
                                   )
 
                               else:
-                                  # Check branches
+
+                                  # Fetch all branches using pagination
                                   branch_response = gh_api(
-                                      f"repos/{org}/{repo}/branches"
-                                      "?per_page=100"
+                                      endpoint + "/branches?per_page=100"
                                   )
 
                                   if branch_response.returncode != 0:
+
                                       status = "VALIDATION_ERROR"
-                                      details = branch_response.stderr.strip()
+                                      details = (
+                                          branch_response.stderr.strip()
+                                      )
 
                                   else:
+
                                       branches = json.loads(
                                           branch_response.stdout
                                       )
@@ -170,17 +245,22 @@ jobs:
                                       branch_count = len(branch_names)
 
                                       if default_branch in branch_names:
+
                                           status = "REPOSITORY_VALIDATED"
+
                                           details = (
                                               "Repository exists, visibility "
                                               "matches and default branch "
                                               "is available"
                                           )
+
                                       else:
+
                                           status = "DEFAULT_BRANCH_MISSING"
+
                                           details = (
-                                              "Default branch is not present "
-                                              "in the branch list"
+                                              "Default branch not found "
+                                              "in branch list"
                                           )
 
                       print(f"Status: {status}")
@@ -202,7 +282,7 @@ jobs:
               print(f"ERROR: {error}")
               sys.exit(1)
 
-          # Generate CSV report
+          # Generate validation report
           fields = [
               "project-name",
               "source_repo",
@@ -217,7 +297,10 @@ jobs:
           ]
 
           with open(
-              OUTPUT_FILE, "w", newline="", encoding="utf-8"
+              OUTPUT_FILE,
+              "w",
+              newline="",
+              encoding="utf-8"
           ) as file:
 
               writer = csv.DictWriter(
@@ -231,20 +314,24 @@ jobs:
           # Summary
           total = len(results)
 
-          completed = sum(
+          validated = sum(
               r["status"] == "REPOSITORY_VALIDATED"
               for r in results
           )
 
-          failed = total - completed
+          failed = total - validated
 
-          print("\n========== MIGRATION VALIDATION SUMMARY ==========")
+          print("\n==========================================")
+          print("       MIGRATION VALIDATION SUMMARY")
+          print("==========================================")
           print(f"Total repositories : {total}")
-          print(f"Validated          : {completed}")
+          print(f"Validated          : {validated}")
           print(f"Needs investigation: {failed}")
-          print("==================================================")
+          print("==========================================")
 
-          print(f"\nValidation report generated: {OUTPUT_FILE}")
+          print(
+              f"\nReport generated: {OUTPUT_FILE}"
+          )
           PY
 
       # Step 4: Upload validation report
